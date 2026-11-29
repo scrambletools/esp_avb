@@ -27,6 +27,7 @@
 #include "sdkconfig.h"
 
 #include "avb.h"
+#include "avbrestart.h"
 
 #if CONFIG_ESP_AVB_COPROCESSOR_FW_OBJECT
 
@@ -246,7 +247,7 @@ void avb_cpfw_tick(avb_state_s *state) {
 
   if (s_cpfw.phase == cpfw_restarting && now >= s_cpfw.restart_at_us) {
     avbwarn("Coprocessor firmware: restarting with the new image");
-    esp_restart();
+    avb_restart();
   }
 }
 

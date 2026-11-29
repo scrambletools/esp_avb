@@ -36,6 +36,7 @@
 #include "sdkconfig.h"
 
 #include "avb.h"
+#include "avbrestart.h"
 
 #if CONFIG_ESP_AVB_FIRMWARE_OBJECT
 
@@ -117,6 +118,16 @@ void avb_fw_init(void) {
     avbwarn("Firmware: new image pending verify (kept once gPTP is valid, "
             "rolled back if not within 60 s)");
   }
+  /* The bootloader runs the slot otadata selects unless that image fails
+   * to load, when it falls back to another slot. A difference here is that
+   * fallback, not a rollback or a new boot selection. */
+  const esp_partition_t *selected = esp_ota_get_boot_partition();
+  if (running)
+    avbinfo("Firmware: running %s", running->label);
+  if (running && selected && running->address != selected->address)
+    avberr("Firmware: the bootloader fell back from %s to %s; the selected "
+           "image did not load",
+           selected->label, running->label);
 }
 
 bool avb_fw_object_enabled(void) { return s_fw.slot != NULL; }
@@ -389,7 +400,7 @@ void avb_fw_tick(avb_state_s *state) {
 
   if (s_fw.phase == fw_rebooting && now >= s_fw.reboot_at_us) {
     avbwarn("Firmware: restarting into the new image");
-    esp_restart();
+    avb_restart();
   }
 
   /* The lock went with no reboot pending: start the streams again. */

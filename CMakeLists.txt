@@ -6,7 +6,9 @@
 #   avbcrash.c (the core dump for ATDECC; a no-op unless
 #   ESP_AVB_CRASH_OBJECT), avbfw.c (firmware updates over ATDECC; a no-op
 #   unless ESP_AVB_FIRMWARE_OBJECT), avbcpfw.c (a coprocessor's firmware
-#   over ATDECC; a no-op unless ESP_AVB_COPROCESSOR_FW_OBJECT).
+#   over ATDECC; a no-op unless ESP_AVB_COPROCESSOR_FW_OBJECT),
+#   avbrestart.c (the restart after an upload, once no flash write is in
+#   flight).
 #   - mrp.c holds the MRP family (MSRP / MVRP / MAAP) — the generic
 #     MRP state machines (Applicant/Registrar/LeaveAll/timers per
 #     IEEE 802.1Q-2018 §10) plus the MSRP and MVRP application logic
@@ -31,7 +33,7 @@
 #     notifications).
 
 set(avb_srcs avb.c avbutils.c avbnet.c mrp.c avbstats.c avbregistry.c avblog.c
-    avbcrash.c avbfw.c avbcpfw.c)
+    avbcrash.c avbfw.c avbcpfw.c avbrestart.c)
 set(avb_embed "")
 
 if(CONFIG_ESP_AVB_ROLE_BRIDGE)
@@ -47,7 +49,7 @@ endif()
 
 idf_component_register(SRCS ${avb_srcs}
                        REQUIRES esp_eth
-                       PRIV_REQUIRES app_update esp_app_format esp_codec_dev esp_driver_gptimer esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_hal_clock esp_hw_support esp_netif esp_partition esp_timer esp_wifi espcoredump nvs_flash
+                       PRIV_REQUIRES app_update esp_app_format esp_codec_dev esp_driver_gptimer esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_hal_clock esp_hw_support esp_netif esp_partition esp_timer esp_wifi espcoredump nvs_flash spi_flash
                        INCLUDE_DIRS "." "./include"
                        EMBED_FILES ${avb_embed})
 
