@@ -1,4 +1,4 @@
-version: "2.48.8"
+version: "2.49.0"
 description: "AVB implementation for ESP-IDF"
 url: "https://github.com/scrambletools/esp_avb"
 license: "MIT"
