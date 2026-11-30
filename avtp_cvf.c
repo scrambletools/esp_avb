@@ -64,6 +64,13 @@
 #define CVF_SPIN_MAX_US 30
 /* Fallback wakes, should the alarm not come. */
 #define CVF_PACKET_WAIT_MS 20
+/* The push copies a frame's scan in after publishing it, a small first
+ * chunk so the first packet can go at once, then larger ones; the TX
+ * task waits (woken per chunk, or after this many ticks) for a packet
+ * whose octets are not in yet. */
+#define CVF_COPY_FIRST_CHUNK 2048
+#define CVF_COPY_CHUNK 16384
+#define CVF_COPY_WAIT_TICKS 1
 #define CVF_IDLE_WAIT_MS 100
 /* A ptpd_now() read bracketed by esp_timer reads wider than this is
  * retried, up to CVF_BRACKET_TRIES reads. */
@@ -106,7 +113,8 @@ typedef struct {
   uint64_t presentation_ns; /* gPTP */
   int64_t deadline_us;      /* esp_timer: the last packet goes by then */
   int64_t capture_us;       /* esp_timer: the source's capture time */
-  int64_t pushed_us;        /* esp_timer: queued, ready to send */
+  int64_t pushed_us;        /* esp_timer: published, header ready */
+  _Atomic uint32_t copied;  /* scan octets copied in so far */
   uint32_t jpeg_len;
   uint8_t type;             /* RFC 2435 type */
   uint8_t width;            /* width / 8 */
@@ -176,11 +184,15 @@ typedef struct {
   volatile uint32_t dropped_stopped, packets_sent;        /* TX task */
   volatile uint32_t send_failures, wake_late_max_us;      /* TX task */
   volatile uint64_t bytes_sent;                           /* TX task */
-  /* Stage times: capture to queued, of it the push itself (producer);
-   * queued to first packet, first to last packet, and the time left to
-   * the presentation time at the last packet (TX task). */
-  volatile cvf_stage_s stage_queued, stage_push;
+  /* Stage times: capture to published, of it the push's parse and
+   * header, then the scan copy after publishing (producer); published
+   * to first packet, first to last packet, and the time left to the
+   * presentation time at the last packet (TX task). */
+  volatile cvf_stage_s stage_queued, stage_push, stage_copy;
   volatile cvf_stage_s stage_wait, stage_send, stage_margin;
+  /* The TX task waits for a packet's octets; the push wakes it. */
+  _Atomic bool tx_wants_data;
+  volatile uint32_t copy_waits; /* TX task, per diagnostic window */
 } cvf_ctx_s;
 
 static cvf_ctx_s s_cvf = {.session_lock = portMUX_INITIALIZER_UNLOCKED};
@@ -471,6 +483,12 @@ static void cvf_note_capture(cvf_ctx_s *ctx, int64_t capture_us) {
 
 /* ===== Push ===== */
 
+static void cvf_tx_wake(cvf_ctx_s *ctx) {
+  TaskHandle_t task = ctx->task;
+  if (task)
+    xTaskNotifyGive(task);
+}
+
 esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
                              size_t length, int64_t capture_us,
                              uint32_t flags) {
@@ -522,15 +540,31 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   frame->height = (uint8_t)(ctx->source.height / 8);
   frame->reserved = 0;
   memcpy(frame->qtables, jpeg.qtables, CVF_QTABLES_LEN);
-  memcpy(frame + 1, data + jpeg.scan_offset, jpeg.scan_len);
   frame->capture_us = capture_us;
+  atomic_store_explicit(&frame->copied, 0, memory_order_relaxed);
   frame->pushed_us = esp_timer_get_time();
   cvf_stage_add(&ctx->stage_queued, frame->pushed_us - capture_us);
   cvf_stage_add(&ctx->stage_push, frame->pushed_us - entry_us);
+  /* Published before its scan is in: the TX task sends each packet once
+   * its octets are copied, so the copy runs under the paced send instead
+   * of ahead of it. A frame the TX task drops meanwhile only leaves this
+   * copy writing to space no other push can take until it returns. */
   cvf_ring_publish(ctx, offset, need);
-  TaskHandle_t task = ctx->task;
-  if (task)
-    xTaskNotifyGive(task);
+  cvf_tx_wake(ctx);
+  const uint8_t *scan = data + jpeg.scan_offset;
+  uint8_t *dst = (uint8_t *)(frame + 1);
+  uint32_t copied = 0;
+  while (copied < jpeg.scan_len) {
+    uint32_t chunk = copied == 0 ? CVF_COPY_FIRST_CHUNK : CVF_COPY_CHUNK;
+    if (chunk > jpeg.scan_len - copied)
+      chunk = jpeg.scan_len - copied;
+    memcpy(dst + copied, scan + copied, chunk);
+    copied += chunk;
+    atomic_store_explicit(&frame->copied, copied, memory_order_seq_cst);
+    if (atomic_load_explicit(&ctx->tx_wants_data, memory_order_seq_cst))
+      cvf_tx_wake(ctx);
+  }
+  cvf_stage_add(&ctx->stage_copy, esp_timer_get_time() - frame->pushed_us);
   return ESP_OK;
 }
 
@@ -658,6 +692,20 @@ static void cvf_send_mjpeg_packet(cvf_ctx_s *ctx, const cvf_session_s *session,
   ctx->bytes_sent += packet_len;
 }
 
+/* The scan octets a frame must have copied in before packet packet_index
+ * can go (as cvf_send_mjpeg_packet fills it). */
+static uint32_t cvf_packet_scan_end(const cvf_session_s *session,
+                                    const cvf_frame_s *frame,
+                                    uint32_t packet_index,
+                                    uint32_t scan_sent) {
+  uint32_t capacity =
+      session->max_frame_size - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
+  if (packet_index == 0)
+    capacity -= CVF_QTABLE_HDR_LEN + CVF_QTABLES_LEN;
+  uint32_t end = scan_sent + capacity;
+  return end > frame->scan_len ? frame->scan_len : end;
+}
+
 static void cvf_tx_task(void *arg) {
   cvf_ctx_s *ctx = (cvf_ctx_s *)arg;
   cvf_session_s session = {0};
@@ -722,6 +770,24 @@ static void cvf_tx_task(void *arg) {
       next_tx_us = first_us;
       packet_index = 0;
       scan_sent = 0;
+    }
+
+    /* The push copies the scan in behind the send: wait for this
+     * packet's octets, woken as each chunk lands. */
+    uint32_t want = cvf_packet_scan_end(&session, frame, packet_index,
+                                        scan_sent);
+    if (atomic_load_explicit(&frame->copied, memory_order_seq_cst) < want) {
+      atomic_store_explicit(&ctx->tx_wants_data, true, memory_order_seq_cst);
+      if (atomic_load_explicit(&frame->copied, memory_order_seq_cst) < want)
+        ulTaskNotifyTake(pdTRUE, CVF_COPY_WAIT_TICKS);
+      atomic_store_explicit(&ctx->tx_wants_data, false,
+                            memory_order_seq_cst);
+      ctx->copy_waits++;
+      /* Waiting is not waking late: plan the packet from now. */
+      now_us = esp_timer_get_time();
+      if (next_tx_us < now_us)
+        next_tx_us = now_us;
+      continue;
     }
 
     /* No catching up: never closer than the least gap to the last one. */
@@ -1038,14 +1104,17 @@ static void cvf_stage_text(char *text, size_t size, const char *name,
 static void cvf_stages_diag(cvf_ctx_s *ctx) {
   if (ctx->stage_send.count == 0 && ctx->stage_queued.count == 0)
     return;
-  char queued[48], push[48], wait[48], send[48], margin[48];
-  cvf_stage_text(queued, sizeof(queued), "capture-queued", &ctx->stage_queued);
+  char queued[48], push[48], copy[48], wait[48], send[48], margin[48];
+  cvf_stage_text(queued, sizeof(queued), "capture-published",
+                 &ctx->stage_queued);
   cvf_stage_text(push, sizeof(push), "push", &ctx->stage_push);
-  cvf_stage_text(wait, sizeof(wait), "queued-first", &ctx->stage_wait);
+  cvf_stage_text(copy, sizeof(copy), "copy", &ctx->stage_copy);
+  cvf_stage_text(wait, sizeof(wait), "published-first", &ctx->stage_wait);
   cvf_stage_text(send, sizeof(send), "first-last", &ctx->stage_send);
   cvf_stage_text(margin, sizeof(margin), "margin", &ctx->stage_margin);
-  avbinfo("VIDEO-STAGES us mean/min/max:%s%s%s%s%s", queued, push, wait, send,
-          margin);
+  avbinfo("VIDEO-STAGES us mean/min/max:%s%s%s%s%s%s, copy waits %lu", queued,
+          push, copy, wait, send, margin, (unsigned long)ctx->copy_waits);
+  ctx->copy_waits = 0;
 }
 
 void avb_cvf_print_diag(void) {
