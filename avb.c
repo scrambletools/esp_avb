@@ -3513,7 +3513,11 @@ static void avb_persist_apply(avb_state_s *state) {
               "not supported by current descriptor",
               i);
     }
-    if (p->version < 3 && src->presentation_time_offset_ns == 0) {
+    if (!any_nonzero8(src->stream_format)) {
+      /* No earlier build saved this output (one added since, such as the
+       * video output): its zero offset is not a setting. Keep the config
+       * default. */
+    } else if (p->version < 3 && src->presentation_time_offset_ns == 0) {
       /* v2 had this field but always saved zero as a placeholder. Keep the
        * config default for upgraded blobs. v3+ treats zero as a valid Milan
        * SET_MAX_TRANSIT_TIME value. */
