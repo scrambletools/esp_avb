@@ -779,13 +779,16 @@ menu "AVB Configuration"
 
     config ESP_AVB_VIDEO_CLASS_A
         bool "Send the video stream in SR Class A"
-        default n
+        default y
         depends on ESP_AVB_VIDEO
         help
-            The video output reserves Class B by default. With this
-            option it reserves Class A instead, at the same rate: an
-            MJPEG stream sends one 1129-octet AVTPDU each 125 us (74.9
-            Mb/s), and an H.264 one sends AVTPDUs of at most 728 octets.
+            The video output reserves Class A, with Class A's 2 ms max
+            transit time until a controller sets another: an MJPEG
+            stream sends one 1129-octet AVTPDU each 125 us (74.9 Mb/s),
+            and an H.264 one AVTPDUs of at most 728 octets. Turn it off
+            for Class B at the same rate (two 1129-octet AVTPDUs each
+            250 us, or 1500-octet ones for H.264), with the configured
+            default max transit time.
 
     config ESP_AVB_TALKER_MIN_OFFSET_WIFI_US
         int "Least presentation offset of a Wi-Fi station's talker (µs)"

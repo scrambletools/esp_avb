@@ -1557,8 +1557,9 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
       memcpy(&state->output_streams[crf_out_index].stream_format, crf_out_bytes,
              sizeof(crf_out_bytes));
     }
-    /* The video output: the source's first format, in its class (B
-     * unless ESP_AVB_VIDEO_CLASS_A). */
+    /* The video output: the source's first format, in its class (A
+     * unless ESP_AVB_VIDEO_CLASS_A is off), with Class A's max transit
+     * time when in Class A. */
     if (video_output) {
       avb_talker_stream_s *video =
           &state->output_streams[AVB_VIDEO_OUTPUT_INDEX];
@@ -1569,6 +1570,8 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
       video->stream_info_flags.class_b = AVTP_CVF_CLASS_B;
       memcpy(video->vlan_id,
              state->msrp_mappings[AVTP_CVF_CLASS_B ? 1 : 0].vlan_id, 2);
+      if (!AVTP_CVF_CLASS_B)
+        video->presentation_time_offset_ns = AVTP_CVF_CLASS_A_MAX_TRANSIT_NS;
     }
   }
 

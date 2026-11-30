@@ -306,13 +306,16 @@ typedef union {
 } avtp_stream_format_s; // 64 bytes
 
 /* A CVF stream's TSpec, fixed per format, within 75 % of a 100 Mb/s
- * port once each frame's 42 octets of wire overhead count. Class B
- * (the default): MJPEG two 1129-octet AVTPDUs each 250 us, 74.9 Mb/s,
- * about 270 KB a frame at 32.4 fps; H.264 one 1500-octet AVTPDU,
- * 49.3 Mb/s. Class A (ESP_AVB_VIDEO_CLASS_A) keeps those rates: MJPEG
- * one 1129-octet AVTPDU each 125 us, H.264 one of 728 octets. */
+ * port once each frame's 42 octets of wire overhead count. Class A
+ * (ESP_AVB_VIDEO_CLASS_A, the default): MJPEG one 1129-octet AVTPDU
+ * each 125 us, 74.9 Mb/s, about 268 KB a frame at 32.4 fps; H.264 one
+ * 728-octet AVTPDU, 49.3 Mb/s. Class B keeps those rates: MJPEG two
+ * 1129-octet AVTPDUs each 250 us, H.264 one of 1500 octets. */
 #define AVTP_CVF_MJPEG_MAX_FRAME_SIZE 1129
 #define AVTP_CVF_H264_MAX_INTERVAL_FRAMES 1
+/* Class A's max transit time (2 ms, as Milan's default), the video
+ * output's default in Class A. */
+#define AVTP_CVF_CLASS_A_MAX_TRANSIT_NS 2000000u
 #if CONFIG_ESP_AVB_VIDEO_CLASS_A
 #define AVTP_CVF_CLASS_B 0
 #define AVTP_CVF_CLASS_INTERVAL_US 125
