@@ -44,7 +44,14 @@ int atdecc_dispatch_avtp_rx(avb_state_s *state, avtp_msgbuf_u *msg,
   }
 }
 
+/* Set once ENTITY_DEPARTING has gone out before a restart. An advert in
+ * the 300 ms after it had controllers find the entity again and read the
+ * old image as the new one. */
+static bool s_adp_departed;
+
 int avb_send_adp_entity_available(avb_state_s *state) {
+  if (s_adp_departed)
+    return OK;
   adp_message_s msg;
   struct timespec ts;
   int ret;
@@ -95,6 +102,7 @@ int avb_send_adp_entity_departing(avb_state_s *state) {
   int ret = avb_net_send(state, ethertype_avtp, &msg, 4 + body_size + 8, &ts);
   if (ret < 0)
     avberr("send ADP Entity Departing failed: %d", errno);
+  s_adp_departed = true;
   return ret;
 }
 
