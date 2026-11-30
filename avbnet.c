@@ -249,6 +249,14 @@ void avb_net_failover_counts(uint32_t *to_wifi, uint32_t *to_wired,
 #endif
 }
 
+bool avb_net_failover_change_pending(void) {
+#ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
+  return s_failover_changed;
+#else
+  return false;
+#endif
+}
+
 bool avb_net_failover_take_change(void) {
 #ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
   bool changed = s_failover_changed;

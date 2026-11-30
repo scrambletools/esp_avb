@@ -1205,12 +1205,15 @@ void avb_net_capture_begin(uint8_t *buf, size_t cap);
  * changed since the last call. Both false without failover. */
 bool avb_net_failover_wifi(void);
 bool avb_net_failover_take_change(void);
+/* A switch the AVB task has not restarted the streams for yet. */
+bool avb_net_failover_change_pending(void);
 /* Failovers to Wi-Fi, fail-backs to wired and whole seconds spent on
  * Wi-Fi so far (all 0 without failover). */
 void avb_net_failover_counts(uint32_t *to_wifi, uint32_t *to_wired,
                              uint32_t *wifi_seconds);
 void avb_failover_restart_listeners(avb_state_s *state);
 void avb_failover_restart_talkers(avb_state_s *state);
+void avb_failover_recheck_talker(avb_state_s *state, uint16_t index);
 /* Failback (CONFIG_ESP_AVB_WIFI_FAILOVER): whether a return to wired
  * waits, then (AVB task) withdraw over the station and commit it. */
 bool avb_net_failover_wired_pending(void);

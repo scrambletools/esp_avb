@@ -1809,6 +1809,10 @@ static int avb_periodic_send(avb_state_s *state) {
                  ETH_ADDR_LEN) == 0)
         continue;
       /* A Class A stream is not offered over a failover to Wi-Fi. */
+#if defined(CONFIG_ESP_AVB_ATDECC) && defined(CONFIG_ESP_AVB_WIFI_FAILOVER)
+      if (avb_net_failover_wifi())
+        avb_failover_recheck_talker(state, i);
+#endif
       if (state->output_streams[i].failover_parked && avb_net_failover_wifi())
         continue;
       /* MSRP talker — SM-driven; the SM resolves JoinIn vs JoinMt

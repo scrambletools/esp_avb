@@ -6437,6 +6437,32 @@ void avb_failover_leave_wifi(avb_state_s *state) {
   avbinfo("Failover: declarations withdrawn over Wi-Fi before Ethernet");
 }
 
+/* On Wi-Fi a stream's class can change after the failover, by a format
+ * change: a Class A one is withdrawn and parked, and a parked one that is
+ * Class B now is offered over the station. Reformatted while parked, a
+ * stream stayed parked until wired. AVB task. */
+void avb_failover_recheck_talker(avb_state_s *state, uint16_t index) {
+  if (avb_net_failover_change_pending())
+    return; /* the failover restart decides first */
+  avb_talker_stream_s *stream = &state->output_streams[index];
+  bool park = !stream->stream_info_flags.class_b;
+  if (park == stream->failover_parked)
+    return;
+  if (park) {
+    if (stream->streaming)
+      avb_stop_stream_out(state, index);
+    mrp_withdraw_talker(state, 0, &stream->stream_id);
+    avbwarn("Failover: stream_output %u is Class A now; withdrawn until "
+            "wired",
+            index);
+  } else {
+    stream->last_declared = (struct timespec){0};
+    avbinfo("Failover: stream_output %u is Class B now; declared over Wi-Fi",
+            index);
+  }
+  stream->failover_parked = park;
+}
+
 /* Failover moved port 0: every output stops; on Wi-Fi a Class A one is
  * withdrawn and stays down (parked) until wired, a Class B one is
  * declared again over the station and starts on the next Listener Ready.
