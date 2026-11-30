@@ -519,21 +519,28 @@ int avb_send_aecp_rsp_read_descr_stream(avb_state_s *state,
 
   // data for the stream input descriptor
   uint16_t localized_description = 4; // see below for strings
-  avtp_stream_format_s current_format =
-      state->input_streams[index].stream_format;
+  avtp_stream_format_s current_format = {0};
+  bool is_video_stream = is_output && avb_output_is_video(state, index);
   if (is_output) {
     localized_description = 5;
-    current_format = state->output_streams[index].stream_format;
+    if (index < AVB_MAX_NUM_OUTPUT_STREAMS)
+      current_format = state->output_streams[index].stream_format;
     if (index == avb_get_crf_output_index(state)) {
       localized_description =
           18; // strings desc 2, string_2: CRF Media Clock Out
+    } else if (is_video_stream) {
+      localized_description = 26; // strings desc 3, string_2: Video Stream Out
     }
-  } else if (index == avb_get_crf_input_index(state)) {
-    localized_description = 17; // strings desc 2, string_1: CRF Media Clock In
+  } else {
+    if (index < AVB_MAX_NUM_INPUT_STREAMS)
+      current_format = state->input_streams[index].stream_format;
+    if (index == avb_get_crf_input_index(state))
+      localized_description = 17; // strings desc 2, string_1: CRF Media Clock In
   }
+  /* The video output's TSpec is sized for its one class. */
   aem_stream_flags_s stream_flags = {0};
-  stream_flags.class_a = true;
-  stream_flags.class_b = true;
+  stream_flags.class_a = !is_video_stream || !AVTP_CVF_CLASS_B;
+  stream_flags.class_b = !is_video_stream || AVTP_CVF_CLASS_B;
 
   /* formats_offset is an offset from the start of the descriptor (which per
    * IEEE 1722.1 begins at the descriptor_type field, 4 bytes before the
@@ -559,6 +566,9 @@ int avb_send_aecp_rsp_read_descr_stream(avb_state_s *state,
     formats_list = &crf_format;
     number_of_formats = 1;
     current_format = crf_format;
+  } else if (is_video_stream) {
+    /* The video output lists only its source's formats. */
+    number_of_formats = (int)avb_cvf_formats(&formats_list);
   } else if (is_output) {
     formats_list = state->supported_formats_out;
     number_of_formats = state->num_supported_formats_out;
@@ -574,9 +584,10 @@ int avb_send_aecp_rsp_read_descr_stream(avb_state_s *state,
   memset(&descriptor, 0, sizeof(aem_stream_desc_s));
 
   // populate the stream descriptor — copy persisted name if set
-  if (is_output && index < AVB_MAX_NUM_OUTPUT_STREAMS)
-    memcpy(descriptor.object_name,
-           state->descriptor_names[AVB_NAME_STREAM_OUTPUT_0 + index], 64);
+  int output_name_slot = avb_stream_output_name_slot(index);
+  if (is_output && output_name_slot >= 0)
+    memcpy(descriptor.object_name, state->descriptor_names[output_name_slot],
+           64);
   else if (!is_output && index < AVB_MAX_NUM_INPUT_STREAMS)
     memcpy(descriptor.object_name,
            state->descriptor_names[AVB_NAME_STREAM_INPUT_0 + index], 64);
@@ -1786,11 +1797,12 @@ static uint8_t *avb_resolve_name_ptr(avb_state_s *state, uint16_t desc_type,
       return (uint8_t *)
           state->descriptor_names[AVB_NAME_STREAM_INPUT_0 + desc_index];
     return NULL;
-  case aem_desc_type_stream_output:
-    if (desc_index < AVB_MAX_NUM_OUTPUT_STREAMS && name_index == 0)
-      return (uint8_t *)
-          state->descriptor_names[AVB_NAME_STREAM_OUTPUT_0 + desc_index];
+  case aem_desc_type_stream_output: {
+    int name_slot = avb_stream_output_name_slot(desc_index);
+    if (name_slot >= 0 && name_index == 0)
+      return (uint8_t *)state->descriptor_names[name_slot];
     return NULL;
+  }
   case aem_desc_type_control:
     if (desc_index == AEM_CONTROL_TEST_TONE && name_index == 0)
       return (uint8_t *)state->descriptor_names[AVB_NAME_CONTROL_3];
@@ -3716,12 +3728,16 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
     bool is_crf_stream =
         (!is_output && index == avb_get_crf_input_index(state)) ||
         (is_output && index == avb_get_crf_output_index(state));
+    bool is_video_stream = is_output && avb_output_is_video(state, index);
     bool format_supported = false;
     if (is_crf_stream) {
       uint8_t crf_bytes[8];
       avb_crf_format_for_rate(state->config.default_sample_rate, crf_bytes);
       if (memcmp(requested, crf_bytes, sizeof(crf_bytes)) == 0)
         format_supported = true;
+    } else if (is_video_stream) {
+      /* Only the video source's formats; no audio rate goes with them. */
+      format_supported = avb_cvf_format_supported(requested);
     } else {
       const avtp_stream_format_s *supported = is_output
                                                   ? state->supported_formats_out
@@ -3749,9 +3765,11 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
     bool target_running =
         is_output ? state->output_streams[index].streaming
                   : state->input_streams[index].connected;
+    /* The video output does not run on the codec clock. */
     bool any_running = false;
     for (int i = 0; i < state->num_output_streams; i++) {
-      if (state->output_streams[i].streaming)
+      if (state->output_streams[i].streaming &&
+          !avb_output_is_video(state, (uint16_t)i))
         any_running = true;
     }
     for (int i = 0; i < state->num_input_streams; i++) {
@@ -3759,7 +3777,7 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
         any_running = true;
     }
     uint32_t new_rate = state->config.default_sample_rate;
-    if (format_supported && !is_crf_stream) {
+    if (format_supported && !is_crf_stream && !is_video_stream) {
       new_rate = (requested->aaf_pcm.subtype == avtp_subtype_61883)
                      ? cip_sfc_to_sample_rate(requested->am824.fdf_sfc)
                      : aaf_code_to_sample_rate(requested->aaf_pcm.sample_rate);
@@ -3787,6 +3805,10 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
     } else {
       changed = memcmp(current, requested, sizeof(avtp_stream_format_s)) != 0;
       if (rate_change && avb_audio_set_rate(state, new_rate) != ESP_OK) {
+        status = aecp_status_entity_misbehaving;
+      } else if (is_video_stream && changed &&
+                 avb_cvf_select_format(requested) != ESP_OK) {
+        /* The source could not switch codecs. */
         status = aecp_status_entity_misbehaving;
       } else if (is_output) {
         bool old_class_b = false, new_class_b = false;
@@ -3925,9 +3947,10 @@ int avb_process_aecp_cmd_set_clock_source(avb_state_s *state,
   uint8_t *csi_ptr = (uint8_t *)cmd + sizeof(aecp_aem_short_s);
   uint16_t requested_index = (uint16_t)octets_to_uint(csi_ptr, 2);
 
+  /* The video output does not follow the media clock. */
   bool output_stream_running = false;
   for (uint16_t i = 0; i < state->num_output_streams; i++) {
-    if (state->output_streams[i].streaming) {
+    if (state->output_streams[i].streaming && !avb_output_is_video(state, i)) {
       output_stream_running = true;
       break;
     }
@@ -4039,9 +4062,11 @@ int avb_process_aecp_cmd_sampling_rate(avb_state_s *state,
       if (state->supported_sample_rates.sample_rates[i] == requested)
         supported = true;
     }
+    /* The video output has no audio rate and may keep streaming. */
     bool any_running = false;
     for (int i = 0; i < state->num_output_streams; i++) {
-      if (state->output_streams[i].streaming)
+      if (state->output_streams[i].streaming &&
+          !avb_output_is_video(state, (uint16_t)i))
         any_running = true;
     }
     for (int i = 0; i < state->num_input_streams; i++) {
@@ -4075,6 +4100,8 @@ int avb_process_aecp_cmd_sampling_rate(avb_state_s *state,
       for (uint16_t i = 0; i < state->num_input_streams; i++)
         memcpy(&state->input_streams[i].stream_format, formats_in[i], 8);
       for (uint16_t i = 0; i < state->num_output_streams; i++) {
+        if (avb_output_is_video(state, i))
+          continue;
         memcpy(&state->output_streams[i].stream_format, formats_out[i], 8);
         avb_output_stream_declare_now(state, i, -1);
       }
@@ -4102,6 +4129,8 @@ int avb_process_aecp_cmd_sampling_rate(avb_state_s *state,
       avb_persist_append_input_stream(state, i);
     }
     for (uint16_t i = 0; i < state->num_output_streams; i++) {
+      if (avb_output_is_video(state, i))
+        continue; /* its format did not change */
       avb_unsol_notify_stream_format(state, &cmd->common, true, i);
       avb_persist_append_output_stream(state, i);
     }
@@ -4523,6 +4552,12 @@ uint16_t avb_fill_rsp_get_counters(avb_state_s *state, aecp_get_counters_s *msg,
       memset(&response->counters_block, 0, sizeof(response->counters_block));
     break;
   case aem_desc_type_stream_output:
+    /* The video output counts its own AVTPDUs and frames. */
+    if (avb_output_is_video(state, descriptor_index)) {
+      avb_cvf_get_counters(&response->counters_valid.stream_out_counters_val,
+                           &response->counters_block.stream_out_counters);
+      break;
+    }
     avb_get_stream_out_counters(
         &response->counters_valid.stream_out_counters_val,
         &response->counters_block.stream_out_counters);
@@ -5516,9 +5551,10 @@ int avb_process_acmp_connect_tx_command(avb_state_s *state, acmp_message_s *msg,
      * its reservation under the same stream ID, which switches can hold
      * stale for an hour. */
     if (avb_net_failover_wifi()) {
-      if (!stream->stream_info_flags.class_b) {
-        avbinfo("ACMP: stream %d is Class A, not offered over Wi-Fi",
-                talker_uid);
+      if (!stream->stream_info_flags.class_b ||
+          avb_output_is_video(state, talker_uid)) {
+        avbinfo("ACMP: stream %d is %s, not offered over Wi-Fi", talker_uid,
+                avb_output_is_video(state, talker_uid) ? "video" : "Class A");
         avb_send_acmp_response(state, tx_response_type, msg,
                                acmp_status_talker_misbehaving);
         return ERROR;
@@ -6445,16 +6481,18 @@ void avb_failover_recheck_talker(avb_state_s *state, uint16_t index) {
   if (avb_net_failover_change_pending())
     return; /* the failover restart decides first */
   avb_talker_stream_s *stream = &state->output_streams[index];
-  bool park = !stream->stream_info_flags.class_b;
+  /* The video stream, Class B but far above what Wi-Fi carries, is
+   * parked like a Class A one. */
+  bool park = !stream->stream_info_flags.class_b ||
+              avb_output_is_video(state, index);
   if (park == stream->failover_parked)
     return;
   if (park) {
     if (stream->streaming)
       avb_stop_stream_out(state, index);
     mrp_withdraw_talker(state, 0, &stream->stream_id);
-    avbwarn("Failover: stream_output %u is Class A now; withdrawn until "
-            "wired",
-            index);
+    avbwarn("Failover: stream_output %u is %s now; withdrawn until wired",
+            index, avb_output_is_video(state, index) ? "video" : "Class A");
   } else {
     stream->last_declared = (struct timespec){0};
     avbinfo("Failover: stream_output %u is Class B now; declared over Wi-Fi",
@@ -6473,11 +6511,12 @@ void avb_failover_restart_talkers(avb_state_s *state) {
     avb_talker_stream_s *stream = &state->output_streams[i];
     if (stream->streaming)
       avb_stop_stream_out(state, i);
-    bool park = wifi && !stream->stream_info_flags.class_b;
+    bool video = avb_output_is_video(state, i);
+    bool park = wifi && (!stream->stream_info_flags.class_b || video);
     if (park && !stream->failover_parked) {
       mrp_withdraw_talker(state, 0, &stream->stream_id);
-      avbwarn("Failover: stream_output %u is Class A; withdrawn until wired",
-              i);
+      avbwarn("Failover: stream_output %u is %s; withdrawn until wired", i,
+              video ? "video" : "Class A");
     }
     stream->failover_parked = park;
     stream->last_declared = (struct timespec){0}; /* declare at once */

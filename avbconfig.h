@@ -12,6 +12,9 @@
 #ifndef ESP_AVB_CONFIG_H_
 #define ESP_AVB_CONFIG_H_
 
+/* avb.h includes this file first: the CONFIG_ tests below need it. */
+#include "sdkconfig.h"
+
 #if CONFIG_ESP_AVB_MILAN
 #define AVB_DEFAULT_MILAN_COMPLIANT true
 #else
@@ -185,8 +188,11 @@ static const avb_locale_strings_s AVB_LOCALIZED_STRINGS[] = {
                 },
                 /* Strings descriptor 3: localized refs 24..30 */
                 {
-                    "Test Tone", /* 24: Test Tone Control Name */
-                    "Tone",      /* 25: Test Tone Value Name */
+                    "Test Tone",        /* 24: Test Tone Control Name */
+                    "Tone",             /* 25: Test Tone Value Name */
+#if CONFIG_ESP_AVB_VIDEO
+                    "Video Stream Out", /* 26: Video Stream Output Name */
+#endif
                 },
             },
     },

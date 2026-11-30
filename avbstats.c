@@ -582,6 +582,7 @@ static void avb_cpu_stats_tick(void) {
    * when its session isn't active. */
   avb_stream_in_print_diag();
   avb_stream_out_print_diag();
+  avb_cvf_print_diag();
   if (s_state)
     avb_pll_print_stats(s_state);
 

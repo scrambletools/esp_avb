@@ -751,6 +751,42 @@ menu "AVB Configuration"
             listener is connected to it; controllers see the new ID in
             GET_STREAM_INFO. Shrinks keep the ID.
 
+    config ESP_AVB_VIDEO
+        bool "Compressed video talker (IEEE 1722 CVF)"
+        default n
+        depends on ESP_AVB && IDF_TARGET_ESP32P4 && SPIRAM && !ESP_AVB_ROLE_BRIDGE && !ESP_AVB_ROLE_ENDPOINT_WIRELESS
+        help
+            A third Stream Output, index 2, that sends the frames an
+            application's encoder hands over (esp_avb_video_register,
+            esp_avb_video_push) as IEEE 1722-2016 Compressed Video
+            Format streams: MJPEG (RFC 2435) for now. The stream is
+            Class B, its TSpec fixed per format, and each frame's
+            packets go out paced across the frame period. It starts on
+            an MSRP Listener Ready, with or without ACMP, and stops when
+            the listener goes. The output exists only while a source is
+            registered. It does not stream together with the audio
+            output, which keeps core 1 to itself.
+
+    config ESP_AVB_VIDEO_QUEUE_KB
+        int "Video frame queue (KB of PSRAM)"
+        default 1024
+        range 256 8192
+        depends on ESP_AVB_VIDEO
+        help
+            The ring in PSRAM that holds pushed frames until they are
+            sent. A frame that does not fit is dropped. 1024 KB holds
+            about four 1080p MJPEG frames at quality 30.
+
+    config ESP_AVB_VIDEO_CLASS_A
+        bool "Send the video stream in SR Class A"
+        default n
+        depends on ESP_AVB_VIDEO
+        help
+            The video output reserves Class B by default. With this
+            option it reserves Class A instead, at the same rate: an
+            MJPEG stream sends one 1129-octet AVTPDU each 125 us (74.9
+            Mb/s), and an H.264 one sends AVTPDUs of at most 728 octets.
+
     config ESP_AVB_TALKER_MIN_OFFSET_WIFI_US
         int "Least presentation offset of a Wi-Fi station's talker (µs)"
         default 30000

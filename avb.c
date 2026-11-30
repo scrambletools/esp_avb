@@ -383,8 +383,13 @@ static uint8_t s_output_gen_journaled[AVB_PERSIST_MAX_OUTPUT_STREAMS];
  * before any listener picks a class, and a switch may keep the first
  * value it learned (observed: a switch still forwarding Class A 30 s
  * after the talker re-declared Class B), so the boot declaration has
- * to carry the class the format was built for. */
+ * to carry the class the format was built for. A compressed video
+ * format is Class B, the class its TSpec is sized for. */
 bool avb_output_format_class(const avtp_stream_format_s *fmt, bool *class_b) {
+  if (fmt->cvf.subtype == avtp_subtype_cvf) {
+    *class_b = AVTP_CVF_CLASS_B;
+    return true;
+  }
   if (fmt->aaf_pcm.subtype != avtp_subtype_aaf)
     return false;
   uint32_t sample_rate = aaf_code_to_sample_rate(fmt->aaf_pcm.sample_rate);
@@ -414,15 +419,22 @@ bool avb_output_stream_class_from_format(avb_state_s *state, uint16_t index) {
                                &class_b))
     return false;
   avb_output_stream_set_class(state, index, class_b);
-  avbinfo("Stream out %u: class %c from its %u us frames", index,
-          class_b ? 'B' : 'A', class_b ? 250u : 125u);
+  if (state->output_streams[index].stream_format.cvf.subtype ==
+      avtp_subtype_cvf)
+    avbinfo("Stream out %u: class %c for compressed video", index,
+            class_b ? 'B' : 'A');
+  else
+    avbinfo("Stream out %u: class %c from its %u us frames", index,
+            class_b ? 'B' : 'A', class_b ? 250u : 125u);
   return true;
 }
 
 #if !defined(CONFIG_ESP_AVB_ROLE_BRIDGE)
 static void avb_output_streams_class_from_format(avb_state_s *state) {
   for (uint16_t i = 0; i < state->num_output_streams; i++) {
-    if (i < AVB_PERSIST_MAX_OUTPUT_STREAMS && s_output_class_journaled[i]) {
+    /* The video stream is Class B whatever a journal record says. */
+    if (i < AVB_PERSIST_MAX_OUTPUT_STREAMS && s_output_class_journaled[i] &&
+        !avb_output_is_video(state, i)) {
       bool class_b = s_output_class_journaled[i] == 2;
       avb_output_stream_set_class(state, i, class_b);
       avbinfo("Stream out %u: class %c as last saved", i,
@@ -1245,6 +1257,11 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
   uint64_t model_id = state->config.model_id;
   int_to_octets(&model_id, state->own_entity.summary.model_id, 8);
 
+  /* The video output (Stream Output 2) exists with a registered video
+   * source; it streams in Class B. */
+  bool video_output = config->talker && AVB_ENTITY_HAS_STREAMS &&
+                      avb_cvf_registered();
+
   // Set entity capabilities
   avb_entity_cap_s entity_caps;
   memset(&entity_caps, 0, sizeof(avb_entity_cap_s));
@@ -1252,13 +1269,14 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
   /* SR class advertised in the entity capabilities. On Wi-Fi-medium
    * ports the bridge's v1 admission policy admits Class B only, so
    * the endpoint advertises Class B and not Class A there. On wired
-   * Ethernet we keep the historical Class A advertisement. */
+   * Ethernet we keep the historical Class A advertisement, and Class B
+   * too for a video output. */
   if (state->port[0].medium == avb_port_medium_wifi_ftm) {
     entity_caps.class_a = false;
     entity_caps.class_b = true;
   } else {
     entity_caps.class_a = true;
-    entity_caps.class_b = false;
+    entity_caps.class_b = video_output;
   }
   entity_caps.aem_supported = true;
   entity_caps.aem_config_index_valid = true;
@@ -1337,13 +1355,15 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
 
   // Set talker sources and capabilities
   if (config->talker && AVB_ENTITY_HAS_STREAMS) {
-    uint16_t talker_sources = AVB_MAX_NUM_OUTPUT_STREAMS;
+    uint16_t talker_sources =
+        video_output ? AVB_VIDEO_OUTPUT_INDEX + 1 : AVB_NUM_AUDIO_OUTPUT_STREAMS;
     int_to_octets(&talker_sources,
                   state->own_entity.summary.talker_stream_sources, 2);
     avb_talker_cap_s talker_caps;
     memset(&talker_caps, 0, sizeof(avb_talker_cap_s));
     talker_caps.implemented = true;
     talker_caps.audio_source = 1;
+    talker_caps.video_source = video_output ? 1 : 0;
     memcpy(&state->own_entity.summary.talker_capabilities, &talker_caps,
            sizeof(avb_talker_cap_s));
     avbinfo("AVB endpoint configured as TALKER");
@@ -1506,7 +1526,8 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
 
   // Build output streams
   if (state->config.talker) {
-    state->num_output_streams = AVB_MAX_NUM_OUTPUT_STREAMS;
+    state->num_output_streams =
+        video_output ? AVB_VIDEO_OUTPUT_INDEX + 1 : AVB_NUM_AUDIO_OUTPUT_STREAMS;
     avb_talker_stream_s output_stream = {0};
 
     memcpy(&output_stream.stream_info_flags, &info_flags,
@@ -1535,6 +1556,19 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
              sizeof(avtp_stream_format_s));
       memcpy(&state->output_streams[crf_out_index].stream_format, crf_out_bytes,
              sizeof(crf_out_bytes));
+    }
+    /* The video output: the source's first format, in its class (B
+     * unless ESP_AVB_VIDEO_CLASS_A). */
+    if (video_output) {
+      avb_talker_stream_s *video =
+          &state->output_streams[AVB_VIDEO_OUTPUT_INDEX];
+      const avtp_stream_format_s *video_formats;
+      if (avb_cvf_formats(&video_formats) > 0)
+        memcpy(&video->stream_format, &video_formats[0],
+               sizeof(avtp_stream_format_s));
+      video->stream_info_flags.class_b = AVTP_CVF_CLASS_B;
+      memcpy(video->vlan_id,
+             state->msrp_mappings[AVTP_CVF_CLASS_B ? 1 : 0].vlan_id, 2);
     }
   }
 
@@ -2656,6 +2690,10 @@ static bool avb_persist_stream_format_supported(avb_state_s *state,
     return false;
   }
 
+  /* The video output takes only its source's formats. */
+  if (is_output && avb_output_is_video(state, index))
+    return avb_cvf_format_supported((const avtp_stream_format_s *)format);
+
   bool is_crf_stream =
       (!is_output && index == avb_get_crf_input_index(state)) ||
       (is_output && index == avb_get_crf_output_index(state));
@@ -2733,6 +2771,9 @@ uint16_t avb_stream_format_channels(const avtp_stream_format_s *fmt) {
 bool avb_stream_format_at_rate(avb_state_s *state, bool is_output,
                                uint16_t index, uint8_t format[8],
                                uint32_t rate_hz) {
+  /* Video has no audio rate: its format stays as it is. */
+  if (is_output && avb_output_is_video(state, index))
+    return true;
   bool is_crf_stream =
       (!is_output && index == avb_get_crf_input_index(state)) ||
       (is_output && index == avb_get_crf_output_index(state));
@@ -2774,6 +2815,8 @@ static bool avb_persist_normalize_stream_format(avb_state_s *state,
                                                 uint8_t format[8]) {
   if (!avb_persist_stream_format_supported(state, is_output, index, format))
     return false;
+  if (is_output && avb_output_is_video(state, index))
+    return true; /* a video format has no rate to coerce */
 
   bool is_crf_stream =
       (!is_output && index == avb_get_crf_input_index(state)) ||

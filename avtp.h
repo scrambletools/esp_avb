@@ -43,6 +43,7 @@ typedef struct avb_state_s avb_state_s;
 typedef enum {
   avtp_subtype_61883 = 0x00,
   avtp_subtype_aaf = 0x02,
+  avtp_subtype_cvf = 0x03,
   avtp_subtype_crf = 0x04,
   avtp_subtype_adp = 0xfa,
   avtp_subtype_aecp = 0xfb,
@@ -274,6 +275,26 @@ typedef struct {
   uint8_t base_frequency_l;         // low byte
 } avtp_stream_format_crf_s;         // 8 bytes
 
+/* CVF format and format_subtype values (IEEE 1722-2016 Tables 19, 20). */
+#define AVTP_CVF_FORMAT_RFC 0x02
+#define AVTP_CVF_FORMAT_SUBTYPE_MJPEG 0x00
+#define AVTP_CVF_FORMAT_SUBTYPE_H264 0x01
+
+/* CVF stream format (IEEE 1722-2016 I.2.5). The MJPEG fields follow
+ * I.2.5.2; an H.264 format leaves them zero. */
+typedef struct {
+  uint8_t subtype : 7; // 0x03 for CVF
+  uint8_t vendor_defined : 1;
+  uint8_t format;          // AVTP_CVF_FORMAT_RFC
+  uint8_t format_subtype;  // AVTP_CVF_FORMAT_SUBTYPE_*
+  uint8_t reserved1 : 7;
+  uint8_t progressive : 1; // MJPEG p: progressive scan (type_specific 0)
+  uint8_t reserved2;
+  uint8_t type;            // MJPEG: RFC 2435 type, 1 for 4:2:0
+  uint8_t width;           // MJPEG: width in 8-pixel units
+  uint8_t height;          // MJPEG: height in 8-pixel units
+} avtp_stream_format_cvf_s; // 8 bytes
+
 /* AVTP Stream Format */
 typedef union {
   uint8_t subtype : 7;
@@ -281,7 +302,38 @@ typedef union {
   avtp_stream_format_am824_s am824;
   avtp_stream_format_aaf_pcm_s aaf_pcm;
   avtp_stream_format_crf_s crf;
+  avtp_stream_format_cvf_s cvf;
 } avtp_stream_format_s; // 64 bytes
+
+/* A CVF stream's TSpec, fixed per format, within 75 % of a 100 Mb/s
+ * port once each frame's 42 octets of wire overhead count. Class B
+ * (the default): MJPEG two 1129-octet AVTPDUs each 250 us, 74.9 Mb/s,
+ * about 270 KB a frame at 32.4 fps; H.264 one 1500-octet AVTPDU,
+ * 49.3 Mb/s. Class A (ESP_AVB_VIDEO_CLASS_A) keeps those rates: MJPEG
+ * one 1129-octet AVTPDU each 125 us, H.264 one of 728 octets. */
+#define AVTP_CVF_MJPEG_MAX_FRAME_SIZE 1129
+#define AVTP_CVF_H264_MAX_INTERVAL_FRAMES 1
+#if CONFIG_ESP_AVB_VIDEO_CLASS_A
+#define AVTP_CVF_CLASS_B 0
+#define AVTP_CVF_CLASS_INTERVAL_US 125
+#define AVTP_CVF_MJPEG_MAX_INTERVAL_FRAMES 1
+#define AVTP_CVF_H264_MAX_FRAME_SIZE 728
+#else
+#define AVTP_CVF_CLASS_B 1
+#define AVTP_CVF_CLASS_INTERVAL_US 250
+#define AVTP_CVF_MJPEG_MAX_INTERVAL_FRAMES 2
+#define AVTP_CVF_H264_MAX_FRAME_SIZE 1500
+#endif
+
+static inline void avtp_cvf_tspec(const avtp_stream_format_cvf_s *cvf,
+                                  uint16_t *max_frame_size,
+                                  uint16_t *max_interval_frames) {
+  bool mjpeg = cvf->format_subtype == AVTP_CVF_FORMAT_SUBTYPE_MJPEG;
+  *max_frame_size =
+      mjpeg ? AVTP_CVF_MJPEG_MAX_FRAME_SIZE : AVTP_CVF_H264_MAX_FRAME_SIZE;
+  *max_interval_frames = mjpeg ? AVTP_CVF_MJPEG_MAX_INTERVAL_FRAMES
+                               : AVTP_CVF_H264_MAX_INTERVAL_FRAMES;
+}
 
 /* ===== AVTP / MAAP send + process ===== */
 

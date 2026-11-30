@@ -21,6 +21,7 @@
 #     bridge has no talker/listener.
 #   - avbcodec.c, avbpll.c — bridge has no codec or media-clock PLL.
 #   - avbsrc.c, the sample-rate converter for codecs without an APLL.
+#   - avtp_cvf.c, the compressed video talker (CONFIG_ESP_AVB_VIDEO).
 #
 # Bridge-only:
 #   - avbbridge.c (L2 forwarding + codec/PLL no-op stubs)
@@ -40,6 +41,10 @@ if(CONFIG_ESP_AVB_ROLE_BRIDGE)
     list(APPEND avb_srcs avbbridge.c avbfqtss.c)
 else()
     list(APPEND avb_srcs avtp.c avbcodec.c avbpll.c avbsrc.c)
+    # The compressed video talker (Stream Output 2), with CONFIG_ESP_AVB_VIDEO.
+    if(CONFIG_ESP_AVB_VIDEO)
+        list(APPEND avb_srcs avtp_cvf.c)
+    endif()
 endif()
 
 if(CONFIG_ESP_AVB_ATDECC)

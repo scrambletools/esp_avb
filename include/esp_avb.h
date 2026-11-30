@@ -280,6 +280,50 @@ int avb_status(avb_status_s *status);
  **/
 int avb_stop();
 
+/* Compressed video talker (CONFIG_ESP_AVB_VIDEO): an encoder's frames
+ * sent as an IEEE 1722-2016 Compressed Video Format stream on Stream
+ * Output 2. The stream is Class B and starts on an MSRP Listener Ready. */
+typedef enum {
+  ESP_AVB_VIDEO_CODEC_MJPEG = 0, /* baseline JPEG frames, RFC 2435 */
+  ESP_AVB_VIDEO_CODEC_H264 = 1,  /* Annex B access units, RFC 6184 (not yet) */
+} esp_avb_video_codec_t;
+
+#define ESP_AVB_VIDEO_CODEC_BIT(codec) (1u << (codec))
+
+/* esp_avb_video_push flags. */
+#define ESP_AVB_VIDEO_FLAG_KEY_FRAME 0x01 /* decodes alone (every MJPEG frame) */
+
+typedef struct {
+  uint32_t codecs;             /* ESP_AVB_VIDEO_CODEC_BIT() of each codec offered */
+  esp_avb_video_codec_t codec; /* the codec the source starts in */
+  uint16_t width;              /* pixels, a multiple of 8 up to 2040 */
+  uint16_t height;             /* pixels, a multiple of 8 up to 2040 */
+  uint8_t mjpeg_type;          /* RFC 2435 type: 1 for 4:2:0, 0 for 4:2:2 */
+  uint32_t frame_interval_us;  /* nominal time between frames */
+  uint32_t latency_us;         /* longest time from capture to the push */
+  /* Switch the encoder to another offered codec; NULL with one codec. */
+  esp_err_t (*set_codec)(esp_avb_video_codec_t codec, void *context);
+  /* Asks for a key frame soon, after a frame was dropped; may be NULL. */
+  void (*want_keyframe)(void *context);
+  void *context;
+} esp_avb_video_source_t;
+
+/* Register the video source, before avb_start: Stream Output 2 exists
+ * only with one. MJPEG is the only codec so far (ESP_ERR_NOT_SUPPORTED
+ * otherwise). ESP_ERR_NO_MEM when the frame queue cannot be had. */
+esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source);
+
+/* Queue one encoded frame: data is copied, so the caller may reuse its
+ * buffer at once. capture_us is the esp_timer time the frame was
+ * captured; its presentation time is that instant in gPTP time plus the
+ * source's latency, one frame interval and the stream's max transit
+ * time. ESP_ERR_INVALID_STATE while the stream is not streaming,
+ * ESP_ERR_NO_MEM when the queue is full (the frame is dropped),
+ * ESP_ERR_INVALID_ARG for a frame the stream format cannot carry. */
+esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
+                             size_t length, int64_t capture_us,
+                             uint32_t flags);
+
 #undef EXTERN
 #if CONFIG_ESP_AVB_TALKER_CAPTURE_HOOK
 /**

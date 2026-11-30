@@ -6280,6 +6280,31 @@ static int avb_crf_stream_out_start(avb_state_s *state,
   return OK;
 }
 
+#if CONFIG_ESP_AVB_VIDEO
+/* The audio and video outputs do not stream together: the audio talker
+ * spins on core 1 above the video TX task. The CRF output, on a timer,
+ * goes with either. A refusal recurs with each Listener Ready, so it is
+ * logged every 10 s. */
+static bool avb_stream_out_exclusion_refuses(avb_state_s *state,
+                                             uint16_t index) {
+  static int64_t last_log_us;
+  if (index == avb_get_crf_output_index(state))
+    return false;
+  bool video = avb_output_is_video(state, index);
+  bool other_streams =
+      video ? avb_talker_audio_streaming(state) : avb_cvf_streaming();
+  if (!other_streams)
+    return false;
+  int64_t now_us = esp_timer_get_time();
+  if (last_log_us == 0 || now_us - last_log_us > 10 * 1000000LL) {
+    last_log_us = now_us;
+    avbwarn("Stream out %u refused: the %s output is streaming", index,
+            video ? "audio" : "video");
+  }
+  return true;
+}
+#endif
+
 /* Start the AVB stream output task (talker)
  *
  * Generates a sine wave, outputs it through the ES8311 codec via I2S,
@@ -6309,6 +6334,19 @@ int avb_start_stream_out(avb_state_s *state, uint16_t index) {
     avbinfo("Stream out %d deferred: MAAP address not yet acquired", index);
     return ERROR;
   }
+
+#if CONFIG_ESP_AVB_VIDEO
+  if (avb_stream_out_exclusion_refuses(state, index))
+    return ERROR;
+  /* The video output: avtp_cvf.c packetizes and sends the pushed frames. */
+  if (avb_output_is_video(state, index)) {
+    if (avb_cvf_start(state, index) != OK)
+      return ERROR;
+    state->output_streams[index].stop_streaming = false;
+    state->output_streams[index].streaming = true;
+    return OK;
+  }
+#endif
 
   struct stream_out_params_s *params =
       calloc(1, sizeof(struct stream_out_params_s));
@@ -6426,12 +6464,13 @@ int avb_start_stream_out(avb_state_s *state, uint16_t index) {
   return OK;
 }
 
-/* True while an audio (not CRF) output stream is streaming. */
+/* True while an audio (not CRF or video) output stream is streaming. */
 bool avb_talker_audio_streaming(const avb_state_s *state) {
   for (size_t i = 0; i < state->num_output_streams; i++) {
     const avb_talker_stream_s *stream = &state->output_streams[i];
-    if (stream->streaming &&
-        stream->stream_format.aaf_pcm.subtype != avtp_subtype_crf)
+    uint8_t subtype = stream->stream_format.aaf_pcm.subtype;
+    if (stream->streaming && subtype != avtp_subtype_crf &&
+        subtype != avtp_subtype_cvf)
       return true;
   }
   return false;
@@ -6441,6 +6480,8 @@ bool avb_talker_audio_streaming(const avb_state_s *state) {
 int avb_stop_stream_out(avb_state_s *state, uint16_t index) {
   state->output_streams[index].stop_streaming = true;
   state->output_streams[index].streaming = false;
+  if (avb_output_is_video(state, index))
+    avb_cvf_stop(state, index);
   if (s_crf_out && s_crf_out->stream_index == index) {
     /* Tear down the CRF media-clock send timer (see avb_crf_send_cb). */
     esp_timer_stop(s_crf_out->timer);

@@ -1566,6 +1566,11 @@ static void mrp_on_listener_registrar_change(
     avb_talker_stream_s *stream = &state->output_streams[i];
     if (memcmp(wire->stream_id, stream->stream_id, UNIQUE_ID_LEN) != 0)
       continue;
+    /* MSRP alone starts and stops a Milan talker's streams, and the
+     * video output's on any talker: its listeners declare Ready with no
+     * ACMP. */
+    bool msrp_alone = state->config.milan_compliant ||
+                      avb_output_is_video(state, (uint16_t)i);
 
     /* Registrar aged out — LeaveTimer expiry after a LeaveAll with no
      * re-declaration and no wire Lv (the peer vanished silently). On
@@ -1596,7 +1601,7 @@ static void mrp_on_listener_registrar_change(
                 "(count=%u)",
                 i, (unsigned)octets_to_uint(stream->connection_count, 2));
         bool should_stop = !any_listener_ready(stream) ||
-                           (!state->config.milan_compliant &&
+                           (!msrp_alone &&
                             !any_listener_acmp_connected(stream));
         if (should_stop && stream->streaming) {
           avb_stop_stream_out(state, i);
@@ -1632,7 +1637,7 @@ static void mrp_on_listener_registrar_change(
           avb_remove_talker_listener_by_index(stream, lidx);
         }
         bool should_stop = !any_listener_ready(stream) ||
-                           (!state->config.milan_compliant &&
+                           (!msrp_alone &&
                             !any_listener_acmp_connected(stream));
         /* AVB Lite: the transport pass stops the stream once it serves
          * no listener. */
@@ -1671,7 +1676,7 @@ static void mrp_on_listener_registrar_change(
       }
       stream->connected_listeners[lidx].asking_failed = ready_failed;
       bool should_start =
-          state->config.milan_compliant
+          msrp_alone
               ? stream->connected_listeners[lidx].msrp_ready
               : stream->connected_listeners[lidx].acmp_connected;
       /* AVB Lite: avb_lite_update_stream_tx_addrs starts the stream
@@ -1718,7 +1723,7 @@ static void mrp_on_listener_registrar_change(
           stream->connected_listeners[lidx].msrp_ready_live = false;
           stream->connected_listeners[lidx].asking_failed_since_us = 0;
           bool should_stop = !any_listener_ready(stream) ||
-                             (!state->config.milan_compliant &&
+                             (!msrp_alone &&
                               !any_listener_acmp_connected(stream));
           if (should_stop && stream->streaming && !state->avb_lite) {
             avbinfo("MSRP: no listener can receive stream %d — stopping", i);
@@ -4093,6 +4098,14 @@ static void mrp_tx_flush_mvrp(avb_state_s *state, int port, bool leaveall,
  * length excluding FCS: ETH header + VLAN tag + AVTP header + payload. */
 uint16_t avb_compute_tspec_max_frame_size(avb_state_s *state, uint16_t index) {
   avtp_stream_format_s *fmt = &state->output_streams[index].stream_format;
+#if CONFIG_ESP_AVB_VIDEO
+  /* Compressed video: fixed per format (avtp_cvf_tspec). */
+  if (fmt->cvf.subtype == avtp_subtype_cvf) {
+    uint16_t max_frame_size, max_interval_frames;
+    avtp_cvf_tspec(&fmt->cvf, &max_frame_size, &max_interval_frames);
+    return max_frame_size;
+  }
+#endif
   bool class_b = state->output_streams[index].stream_info_flags.class_b;
   int interval_us = class_b ? 250 : 125;
   int channels, bytes_per_sample, sample_rate, avtp_hdr;
@@ -4142,6 +4155,14 @@ uint16_t avb_compute_tspec_max_frame_size(avb_state_s *state, uint16_t index) {
 uint16_t avb_compute_tspec_max_interval_frames(avb_state_s *state,
                                                uint16_t index) {
   avtp_stream_format_s *fmt = &state->output_streams[index].stream_format;
+#if CONFIG_ESP_AVB_VIDEO
+  /* Compressed video: fixed per format, never doubled as below. */
+  if (fmt->cvf.subtype == avtp_subtype_cvf) {
+    uint16_t max_frame_size, max_interval_frames;
+    avtp_cvf_tspec(&fmt->cvf, &max_frame_size, &max_interval_frames);
+    return max_interval_frames;
+  }
+#endif
   uint32_t frames = 1;
   if (fmt->aaf_pcm.subtype == avtp_subtype_aaf) {
     uint32_t sample_rate = aaf_code_to_sample_rate(fmt->aaf_pcm.sample_rate);

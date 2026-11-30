@@ -89,11 +89,19 @@ typedef struct i2s_channel_obj_t *i2s_chan_handle_t;
  * stream is CRF media clock at index 0. Talker endpoints expose output stream
  * 0 as audio and output stream 1 as CRF media clock. The CRF streams are
  * present regardless of CONFIG_ESP_AVB_MILAN; the Kconfig option only toggles
- * whether we advertise Milan compliance in discovery. */
+ * whether we advertise Milan compliance in discovery. With
+ * CONFIG_ESP_AVB_VIDEO and a registered video source, output stream 2 is
+ * the compressed video stream (avtp_cvf.c). */
 #define AVB_MAX_NUM_INPUT_STREAMS 2
-#define AVB_MAX_NUM_OUTPUT_STREAMS 2
+#define AVB_NUM_AUDIO_OUTPUT_STREAMS 2 /* audio and CRF */
+#if CONFIG_ESP_AVB_VIDEO
+#define AVB_MAX_NUM_OUTPUT_STREAMS (AVB_NUM_AUDIO_OUTPUT_STREAMS + 1)
+#else
+#define AVB_MAX_NUM_OUTPUT_STREAMS AVB_NUM_AUDIO_OUTPUT_STREAMS
+#endif
 #define AVB_DEFAULT_CRF_INPUT_INDEX 1
 #define AVB_DEFAULT_CRF_OUTPUT_INDEX 1
+#define AVB_VIDEO_OUTPUT_INDEX 2
 
 /* Periodic message intervals */
 #define MSRP_DOMAIN_INTERVAL_MSEC 500
@@ -264,8 +272,23 @@ typedef enum {
   AVB_NAME_STREAM_OUTPUT_0,
   AVB_NAME_STREAM_OUTPUT_1, // CRF media clock output
   AVB_NAME_CONTROL_3,       // Test Tone, last so persisted names keep their slots
+#if CONFIG_ESP_AVB_VIDEO
+  AVB_NAME_STREAM_OUTPUT_2, // compressed video output
+#endif
   AVB_NAME_COUNT            // total number of settable names
 } avb_name_index_t;
+
+/* The descriptor_names[] slot of a STREAM_OUTPUT's object_name, -1 for
+ * an index without one. */
+static inline int avb_stream_output_name_slot(uint16_t index) {
+  if (index < AVB_NUM_AUDIO_OUTPUT_STREAMS)
+    return AVB_NAME_STREAM_OUTPUT_0 + index;
+#if CONFIG_ESP_AVB_VIDEO
+  if (index == AVB_VIDEO_OUTPUT_INDEX)
+    return AVB_NAME_STREAM_OUTPUT_2;
+#endif
+  return -1;
+}
 
 /* Persistent data saved to NVS flash.
  * Holds user-settable names, control values, stream formats, and
@@ -1525,6 +1548,67 @@ static inline uint32_t avb_output_presentation_offset_ns(const avb_state_s *stat
     offset_ns = floor_ns;
   return offset_ns;
 }
+
+/* True for the compressed video output, which exists while a video
+ * source is registered (CONFIG_ESP_AVB_VIDEO). */
+static inline bool avb_output_is_video(const avb_state_s *state,
+                                       uint16_t index) {
+#if CONFIG_ESP_AVB_VIDEO
+  return index == AVB_VIDEO_OUTPUT_INDEX && index < state->num_output_streams;
+#else
+  (void)state;
+  (void)index;
+  return false;
+#endif
+}
+
+/* avtp_cvf.c: the compressed video talker (IEEE 1722-2016 clause 8) on
+ * output stream AVB_VIDEO_OUTPUT_INDEX. */
+#if CONFIG_ESP_AVB_VIDEO
+bool avb_cvf_registered(void);
+/* The formats the video output lists; the first is its default. */
+size_t avb_cvf_formats(const avtp_stream_format_s **formats);
+bool avb_cvf_format_supported(const avtp_stream_format_s *format);
+/* Switch the source to a listed format's codec (SET_STREAM_FORMAT). */
+esp_err_t avb_cvf_select_format(const avtp_stream_format_s *format);
+int avb_cvf_start(avb_state_s *state, uint16_t index);
+void avb_cvf_stop(avb_state_s *state, uint16_t index);
+bool avb_cvf_streaming(void);
+void avb_cvf_get_counters(aem_stream_out_counters_val_s *valid,
+                          aem_stream_out_counters_s *counters);
+/* The VIDEO-OUT line, from AVB-STATS. */
+void avb_cvf_print_diag(void);
+#else
+static inline bool avb_cvf_registered(void) { return false; }
+static inline size_t avb_cvf_formats(const avtp_stream_format_s **formats) {
+  *formats = NULL;
+  return 0;
+}
+static inline bool avb_cvf_format_supported(const avtp_stream_format_s *format) {
+  (void)format;
+  return false;
+}
+static inline esp_err_t avb_cvf_select_format(const avtp_stream_format_s *format) {
+  (void)format;
+  return ESP_ERR_NOT_SUPPORTED;
+}
+static inline int avb_cvf_start(avb_state_s *state, uint16_t index) {
+  (void)state;
+  (void)index;
+  return ERROR;
+}
+static inline void avb_cvf_stop(avb_state_s *state, uint16_t index) {
+  (void)state;
+  (void)index;
+}
+static inline bool avb_cvf_streaming(void) { return false; }
+static inline void avb_cvf_get_counters(aem_stream_out_counters_val_s *valid,
+                                        aem_stream_out_counters_s *counters) {
+  (void)valid;
+  (void)counters;
+}
+static inline void avb_cvf_print_diag(void) {}
+#endif
 
 /* Codec functions */
 const avb_codec_caps_s *avb_codec_get_caps(avb_codec_type_t codec_type);
