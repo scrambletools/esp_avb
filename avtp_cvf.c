@@ -16,8 +16,9 @@
  * GPTimer alarm, packetizes the frame at the head of the ring and sends
  * its packets spread across the frame period, never closer together
  * than the TSpec allows (MaxIntervalFrames in any class interval, 250
- * us, or 125 us in Class A). A frame whose last packet cannot go by
- * its presentation time less the max transit time is dropped whole.
+ * us, or 125 us in Class A). A frame whose last packet cannot go at
+ * least CVF_LATE_GUARD_US before its presentation time less the max
+ * transit time is dropped whole.
  *
  * The listener assembles an MJPEG frame from the RFC 2435 headers: the
  * main header in every packet, the quantization tables (Q 255) in each
@@ -26,7 +27,9 @@
  * fragments (no STAP-A), each after a 4-octet h264_timestamp left
  * invalid (ptv 0). Either way M marks a frame's last packet, every packet
  * of a frame carries its presentation time in avtp_timestamp, and the
- * last one sets tv (1722-2016 8.4.2.2).
+ * last one sets tv (1722-2016 8.4.2.2). A frame dropped while streaming
+ * (late, queue full, refused) skips one sequence_num, so the listener
+ * sees it missing, and asks the source for a key frame.
  */
 
 #include "avb.h"
@@ -48,12 +51,7 @@
 #define CVF_FU_A_HDR_LEN 2
 #define CVF_NAL_TYPE_FU_A 28
 #define CVF_H264_MAX_NALS 16
-/* Room for either format's largest AVTPDU, whichever class sized it. */
-#define CVF_AVTPDU_MAX_LEN                                                     \
-  (AVTP_CVF_H264_MAX_FRAME_SIZE > AVTP_CVF_MJPEG_MAX_FRAME_SIZE                \
-       ? AVTP_CVF_H264_MAX_FRAME_SIZE                                          \
-       : AVTP_CVF_MJPEG_MAX_FRAME_SIZE)
-#define CVF_PACKET_MAX_LEN (CVF_ETH_HDR_LEN + CVF_AVTPDU_MAX_LEN)
+#define CVF_PACKET_MAX_LEN (CVF_ETH_HDR_LEN + AVTP_CVF_MAX_FRAME_SIZE)
 #define CVF_HEADER_TEMPLATE_LEN (CVF_ETH_HDR_LEN + CVF_HDR_LEN)
 
 /* Byte 1: sv, version 0, mr (bit 3), tv. Byte 22: ptv (bit 5, H.264
@@ -69,6 +67,10 @@
 #define CVF_CLASS_INTERVAL_US AVTP_CVF_CLASS_INTERVAL_US
 /* A frame's packets spread over this share of the frame interval. */
 #define CVF_SPREAD_PERCENT 90
+/* A frame is sent only if its planned last packet leaves this long
+ * before its deadline: the plan assumes the TSpec's least gap from the
+ * first packet, and copy waits or preemption can stretch the send. */
+#define CVF_LATE_GUARD_US 2000
 /* The timer wakes the task this early, and it spins the rest; waits up
  * to CVF_SPIN_MAX_US are spun whole. */
 #define CVF_WAKE_LEAD_US 15
@@ -229,6 +231,10 @@ typedef struct {
   volatile cvf_stage_s stage_wait, stage_send, stage_margin;
   /* The TX task waits for a packet's octets; the push wakes it. */
   _Atomic bool tx_wants_data;
+  /* Frames dropped while streaming, not yet shown: each one skips a
+   * sequence_num, so a listener sees the frame is missing (an H.264
+   * decoder must then wait for an IDR). */
+  _Atomic uint32_t sequence_skips;
   volatile uint32_t copy_waits; /* TX task, per diagnostic window */
 } cvf_ctx_s;
 
@@ -615,11 +621,17 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   }
   if (!parsed) {
     ctx->dropped_bad++;
+    atomic_fetch_add_explicit(&ctx->sequence_skips, 1, memory_order_relaxed);
+    if (ctx->source.want_keyframe)
+      ctx->source.want_keyframe(ctx->source.context);
     return ESP_ERR_INVALID_ARG;
   }
   uint64_t capture_ns;
   if (!cvf_gptp_ns_at(capture_us, &capture_ns)) {
     ctx->dropped_bad++;
+    atomic_fetch_add_explicit(&ctx->sequence_skips, 1, memory_order_relaxed);
+    if (ctx->source.want_keyframe)
+      ctx->source.want_keyframe(ctx->source.context);
     return ESP_ERR_INVALID_STATE;
   }
 
@@ -627,6 +639,7 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   uint32_t offset = 0;
   if (need > ctx->ring_size / 2 || !cvf_ring_reserve(ctx, need, &offset)) {
     ctx->dropped_full++;
+    atomic_fetch_add_explicit(&ctx->sequence_skips, 1, memory_order_relaxed);
     if (ctx->source.want_keyframe)
       ctx->source.want_keyframe(ctx->source.context);
     return ESP_ERR_NO_MEM;
@@ -734,17 +747,21 @@ static uint32_t cvf_frame_packet_count(const cvf_frame_s *frame,
              : cvf_mjpeg_packet_count(frame->scan_len, max_frame_size);
 }
 
-/* Time between a frame's packets: spread over CVF_SPREAD_PERCENT of the
- * frame interval, at the TSpec's least gap while another frame waits,
- * and close enough that the last packet goes by its deadline. */
+/* Time between a frame's packets: an MJPEG frame's spread over
+ * CVF_SPREAD_PERCENT of the frame interval, at the TSpec's least gap
+ * while another frame waits, and close enough that the last packet goes
+ * by its deadline. An H.264 access unit, small but for its spikes, goes
+ * at the reserved rate: spreading it would only spend its margin. */
 static uint32_t cvf_frame_gap_us(cvf_ctx_s *ctx, const cvf_frame_s *frame,
                                  uint32_t packet_count, int64_t first_us,
                                  uint32_t min_gap_us) {
-  if (packet_count < 2 || cvf_ring_has_next(ctx, frame))
+  if (packet_count < 2 || frame->codec == ESP_AVB_VIDEO_CODEC_H264 ||
+      cvf_ring_has_next(ctx, frame))
     return min_gap_us;
   uint32_t interval_us = atomic_load(&ctx->interval_us);
   uint32_t gap_us = interval_us * CVF_SPREAD_PERCENT / 100 / packet_count;
-  int64_t fit_us = (frame->deadline_us - first_us) / (packet_count - 1);
+  int64_t fit_us = (frame->deadline_us - CVF_LATE_GUARD_US - first_us) /
+                   (packet_count - 1);
   if (fit_us < gap_us)
     gap_us = (uint32_t)fit_us;
   return gap_us < min_gap_us ? min_gap_us : gap_us;
@@ -758,6 +775,8 @@ static void cvf_transmit(cvf_ctx_s *ctx, const cvf_session_s *session,
   uint8_t *packet = ctx->packet;
   uint8_t *avtp = packet + CVF_ETH_HDR_LEN;
   uint32_t presentation = (uint32_t)frame->presentation_ns;
+  ctx->sequence += (uint8_t)atomic_exchange_explicit(&ctx->sequence_skips, 0,
+                                                     memory_order_relaxed);
   avtp[2] = ctx->sequence++;
   avtp[12] = (uint8_t)(presentation >> 24);
   avtp[13] = (uint8_t)(presentation >> 16);
@@ -949,9 +968,12 @@ static void cvf_tx_task(void *arg) {
         first_us = last_tx_us + session.min_gap_us;
       int64_t finish_us =
           first_us + (int64_t)(packet_count - 1) * session.min_gap_us;
-      if (finish_us > frame->deadline_us) {
-        /* Its last packet would miss the presentation time. */
+      if (finish_us > frame->deadline_us - CVF_LATE_GUARD_US) {
+        /* Its last packet would miss the presentation time, or come
+         * within the guard of it. */
         ctx->dropped_late++;
+        atomic_fetch_add_explicit(&ctx->sequence_skips, 1,
+                                  memory_order_relaxed);
         cvf_ring_pop(ctx, frame);
         frame = NULL;
         if (ctx->source.want_keyframe)
@@ -1137,10 +1159,10 @@ size_t esp_avb_video_frame_budget(void) {
    * picture the quantization tables too; packets go at least the TSpec's
    * least gap apart. */
   uint32_t gap_us =
-      AVTP_CVF_CLASS_INTERVAL_US / AVTP_CVF_MJPEG_MAX_INTERVAL_FRAMES + 1;
+      AVTP_CVF_CLASS_INTERVAL_US / AVTP_CVF_MAX_INTERVAL_FRAMES + 1;
   uint32_t packets = atomic_load(&ctx->interval_us) / gap_us;
   uint32_t per_packet =
-      AVTP_CVF_MJPEG_MAX_FRAME_SIZE - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
+      AVTP_CVF_MAX_FRAME_SIZE - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
   uint32_t first_extra = CVF_QTABLE_HDR_LEN + CVF_QTABLES_LEN;
   if (packets == 0 || packets * per_packet <= first_extra)
     return 0;
@@ -1241,6 +1263,7 @@ int avb_cvf_start(avb_state_s *state, uint16_t index) {
   ctx->session = session;
   taskEXIT_CRITICAL(&ctx->session_lock);
   ctx->reject_logged = false;
+  atomic_store(&ctx->sequence_skips, 0);
   atomic_fetch_add_explicit(&ctx->session_serial, 1, memory_order_release);
   atomic_store_explicit(&ctx->streaming, true, memory_order_release);
   ctx->starts++;
