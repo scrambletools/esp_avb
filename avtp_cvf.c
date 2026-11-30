@@ -495,8 +495,12 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   (void)flags; /* every MJPEG frame is a key frame */
   int64_t entry_us = esp_timer_get_time();
   cvf_ctx_s *ctx = &s_cvf;
-  if (!ctx->registered ||
-      !atomic_load_explicit(&ctx->streaming, memory_order_acquire))
+  if (!ctx->registered)
+    return ESP_ERR_INVALID_STATE;
+  /* The frame interval is learned from every frame, streaming or not, so
+   * esp_avb_video_frame_budget is right before a listener joins. */
+  cvf_note_capture(ctx, capture_us);
+  if (!atomic_load_explicit(&ctx->streaming, memory_order_acquire))
     return ESP_ERR_INVALID_STATE;
   ctx->frames_pushed++;
   if (length > ctx->peak_frame_bytes)
@@ -513,7 +517,6 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
     ctx->dropped_bad++;
     return ESP_ERR_INVALID_STATE;
   }
-  cvf_note_capture(ctx, capture_us);
 
   uint32_t need = cvf_align(sizeof(cvf_frame_s) + jpeg.scan_len);
   uint32_t offset = 0;
