@@ -847,6 +847,24 @@ esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
 
 bool avb_cvf_registered(void) { return s_cvf.registered; }
 
+size_t esp_avb_video_frame_budget(void) {
+  cvf_ctx_s *ctx = &s_cvf;
+  if (!ctx->registered || ctx->codec != ESP_AVB_VIDEO_CODEC_MJPEG)
+    return 0;
+  /* Every AVTPDU carries the CVF and RFC 2435 headers, the first of a
+   * picture the quantization tables too; packets go at least the TSpec's
+   * least gap apart. */
+  uint32_t gap_us =
+      AVTP_CVF_CLASS_INTERVAL_US / AVTP_CVF_MJPEG_MAX_INTERVAL_FRAMES + 1;
+  uint32_t packets = atomic_load(&ctx->interval_us) / gap_us;
+  uint32_t per_packet =
+      AVTP_CVF_MJPEG_MAX_FRAME_SIZE - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
+  uint32_t first_extra = CVF_QTABLE_HDR_LEN + CVF_QTABLES_LEN;
+  if (packets == 0 || packets * per_packet <= first_extra)
+    return 0;
+  return (size_t)(packets * per_packet - first_extra);
+}
+
 size_t avb_cvf_formats(const avtp_stream_format_s **formats) {
   *formats = s_cvf.formats;
   return s_cvf.registered ? s_cvf.format_count : 0;

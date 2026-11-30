@@ -324,6 +324,13 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
                              size_t length, int64_t capture_us,
                              uint32_t flags);
 
+/* The most JPEG bytes a frame can have and still go out within one frame
+ * period at the stream's reserved rate (the measured frame interval, the
+ * TSpec's AVTPDUs at the least gap between them). A source that sizes its
+ * frames below this, such as by stepping its JPEG quality, keeps them from
+ * being dropped late. 0 before esp_avb_video_register or for H.264. */
+size_t esp_avb_video_frame_budget(void);
+
 #undef EXTERN
 #if CONFIG_ESP_AVB_TALKER_CAPTURE_HOOK
 /**
