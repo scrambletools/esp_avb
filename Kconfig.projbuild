@@ -217,6 +217,26 @@ menu "AVB Configuration"
             esp_hosted_avb's hosted_avb_coprocessor_fw_store() and
             _activate() do the writing.
 
+    config ESP_AVB_RESTART_CORE_RESET
+        bool "Restart after an upload with a core reset"
+        depends on IDF_TARGET_ESP32P4
+        depends on ESP_AVB_FIRMWARE_OBJECT || ESP_AVB_COPROCESSOR_FW_OBJECT
+        default y
+        help
+            On the ESP32-P4, esp_restart() resets only the CPUs, so the
+            flash MSPI keeps the app's settings into the bootloader, which
+            then sometimes misreads the image it boots. On a bridge
+            (2026-11-29) that happened in about 6% of restarts: it read
+            the image header wrong, ran past the image's end and was reset
+            by the RTC watchdog 9 s later, or the image failed its check
+            and the bootloader booted the other slot. Every boot after a
+            full reset (power-on, watchdog) read it right. With this, the
+            restart after an upload is a core reset, as the brownout
+            handler does it, which resets the whole HP system. It skips
+            esp_restart()'s shutdown handlers: on an ESP-Hosted host that
+            is the esp_wifi_stop RPC, and the host resets its coprocessor
+            at boot anyway.
+
     config ESP_AVB_WIFI_UNICAST_STREAMS
         bool "Deliver AVTP streams over Wi-Fi as unicast"
         default y
