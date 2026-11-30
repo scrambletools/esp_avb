@@ -235,6 +235,18 @@ void esp_avb_failover_set_station(bool associated, const uint8_t station_mac[6])
 void esp_avb_failover_use_wifi(bool wifi);
 bool esp_avb_failover_using_wifi(void);
 
+/* True while any stream input or output runs, or a firmware or
+ * coprocessor update has the entity in its update mode: a time an
+ * application should not restart the board. */
+bool esp_avb_busy(void);
+
+/* Restarts the board the way esp_avb does after a firmware upload: with
+ * no flash erase or program in flight, and on the ESP32-P4 with a core
+ * reset (ESP_AVB_RESTART_CORE_RESET), because after esp_restart()'s
+ * CPU-only reset the bootloader sometimes misreads the image it boots.
+ * The core reset skips esp_restart()'s shutdown handlers. */
+void esp_avb_restart(void);
+
 /* Endpoint link policy (AVB Lite §6 item 9): advertise neither EEE nor
  * PAUSE, and do not act on PAUSE. Call between esp_eth_driver_install
  * and esp_eth_start; restart renegotiates at once if the advertisement

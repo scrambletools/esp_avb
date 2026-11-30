@@ -28,6 +28,20 @@
 /* Global state */
 avb_state_s *s_state;
 
+bool esp_avb_busy(void) {
+  avb_state_s *state = s_state;
+  if (!state)
+    return false;
+  avb_entity_cap_s caps;
+  memcpy(&caps, &state->own_entity.summary.entity_capabilities, sizeof(caps));
+  if (caps.efu_mode)
+    return true;
+  for (int i = 0; i < state->num_output_streams; i++)
+    if (state->output_streams[i].streaming)
+      return true;
+  return state->stream_in_active;
+}
+
 #if AVB_AUDIO_TEST_BOOT_RATE_HZ > 0
 static void avb_audio_test_run(avb_state_s *state);
 #endif

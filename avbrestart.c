@@ -22,6 +22,7 @@
  * stalled, the console drained, then the ROM's system reset.
  */
 #include "avbrestart.h"
+#include "esp_avb.h"
 
 #include "esp_flash.h"
 #include "esp_flash_chips/esp_flash_types.h"
@@ -57,3 +58,5 @@ void avb_restart(void) {
   esp_restart();
 #endif
 }
+
+void esp_avb_restart(void) { avb_restart(); }
