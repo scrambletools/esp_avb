@@ -6,22 +6,27 @@
  *
  * Compressed video talker (CONFIG_ESP_AVB_VIDEO): IEEE 1722-2016
  * Compressed Video Format streams on output stream AVB_VIDEO_OUTPUT_INDEX,
- * MJPEG (RFC 2435, 1722-2016 8.4) so far.
+ * MJPEG (RFC 2435, 1722-2016 8.4) or H.264 (RFC 6184, 1722-2016 8.5).
  *
- * esp_avb_video_push, in the encoder's task, checks each JPEG, keeps its
- * quantization tables and copies its scan into a PSRAM ring, with the
- * frame's presentation time in gPTP. A TX task on core 1, woken by a
+ * esp_avb_video_push, in the encoder's task, checks each frame (a JPEG,
+ * whose quantization tables it keeps, or an H.264 Annex B access unit,
+ * whose NAL units it finds) and copies its scan or NAL units into a PSRAM
+ * ring, with the frame's presentation time in gPTP. A TX task on core 1,
+ * woken by a
  * GPTimer alarm, packetizes the frame at the head of the ring and sends
  * its packets spread across the frame period, never closer together
  * than the TSpec allows (MaxIntervalFrames in any class interval, 250
  * us, or 125 us in Class A). A frame whose last packet cannot go by
  * its presentation time less the max transit time is dropped whole.
  *
- * The listener assembles each frame from the RFC 2435 headers: the main
- * header in every packet, the quantization tables (Q 255) in each
- * frame's first one, the fragment offset counting scan octets, and the
- * M bit on its last packet. Every packet of a frame carries the frame's
- * presentation time, and its last one sets tv (1722-2016 8.4.2.2).
+ * The listener assembles an MJPEG frame from the RFC 2435 headers: the
+ * main header in every packet, the quantization tables (Q 255) in each
+ * frame's first one, the fragment offset counting scan octets. An H.264
+ * access unit goes as RFC 6184 single NAL unit packets and FU-A
+ * fragments (no STAP-A), each after a 4-octet h264_timestamp left
+ * invalid (ptv 0). Either way M marks a frame's last packet, every packet
+ * of a frame carries its presentation time in avtp_timestamp, and the
+ * last one sets tv (1722-2016 8.4.2.2).
  */
 
 #include "avb.h"
@@ -38,6 +43,11 @@
 #define CVF_QTABLE_HDR_LEN 4
 #define CVF_QTABLES_LEN 128 /* two 8-bit tables in zigzag order */
 #define CVF_RFC2435_Q_DYNAMIC 255
+/* H.264: the h264_timestamp field, then RFC 6184 payloads. */
+#define CVF_H264_TS_LEN 4
+#define CVF_FU_A_HDR_LEN 2
+#define CVF_NAL_TYPE_FU_A 28
+#define CVF_H264_MAX_NALS 16
 /* Room for either format's largest AVTPDU, whichever class sized it. */
 #define CVF_AVTPDU_MAX_LEN                                                     \
   (AVTP_CVF_H264_MAX_FRAME_SIZE > AVTP_CVF_MJPEG_MAX_FRAME_SIZE                \
@@ -46,7 +56,8 @@
 #define CVF_PACKET_MAX_LEN (CVF_ETH_HDR_LEN + CVF_AVTPDU_MAX_LEN)
 #define CVF_HEADER_TEMPLATE_LEN (CVF_ETH_HDR_LEN + CVF_HDR_LEN)
 
-/* Byte 1: sv, version 0, mr (bit 3), tv. Byte 22: M (bit 4). */
+/* Byte 1: sv, version 0, mr (bit 3), tv. Byte 22: ptv (bit 5, H.264
+ * only, left 0), M (bit 4). */
 #define CVF_SV 0x80
 #define CVF_MR 0x08
 #define CVF_TV 0x01
@@ -106,10 +117,18 @@ static void cvf_stage_add(volatile cvf_stage_s *stage, int64_t us) {
   stage->count++;
 }
 
-/* One queued frame in the ring; its scan follows. */
+/* One H.264 NAL unit of a queued access unit: where it starts after the
+ * record, and its length with its header byte. */
+typedef struct {
+  uint32_t offset;
+  uint32_t len;
+} cvf_nal_s;
+
+/* One queued frame in the ring; its scan (MJPEG) or NAL units (H.264)
+ * follow. */
 typedef struct {
   uint32_t record_len;      /* this record, aligned; or CVF_RING_WRAP */
-  uint32_t scan_len;        /* scan octets after the header */
+  uint32_t scan_len;        /* octets after the record */
   uint64_t presentation_ns; /* gPTP */
   int64_t deadline_us;      /* esp_timer: the last packet goes by then */
   int64_t capture_us;       /* esp_timer: the source's capture time */
@@ -119,9 +138,19 @@ typedef struct {
   uint8_t type;             /* RFC 2435 type */
   uint8_t width;            /* width / 8 */
   uint8_t height;           /* height / 8 */
-  uint8_t reserved;
+  uint8_t codec;            /* esp_avb_video_codec_t */
   uint8_t qtables[CVF_QTABLES_LEN];
+  uint16_t nal_count; /* H.264 */
+  cvf_nal_s nals[CVF_H264_MAX_NALS];
 } cvf_frame_s;
+
+/* Where the TX task is in the frame it sends: scan octets sent (MJPEG),
+ * or the NAL unit and the octets of it sent after its header (H.264). */
+typedef struct {
+  uint32_t scan_sent;
+  uint16_t nal;
+  uint32_t nal_pos;
+} cvf_cursor_s;
 
 /* What one start of the stream sends with, from the AVB task. */
 typedef struct {
@@ -132,6 +161,14 @@ typedef struct {
   eth_addr_t multicast_da;
   uint8_t header[CVF_HEADER_TEMPLATE_LEN];
 } cvf_session_s;
+
+/* An H.264 access unit: its NAL units, from the first one on. */
+typedef struct {
+  uint32_t data_offset; /* the first NAL unit, after its start code */
+  uint32_t data_len;
+  uint16_t nal_count;
+  cvf_nal_s nals[CVF_H264_MAX_NALS]; /* offsets from data_offset */
+} cvf_h264_s;
 
 /* A JPEG as RFC 2435 carries it. */
 typedef struct {
@@ -298,10 +335,10 @@ static uint16_t cvf_be16(const uint8_t *bytes) {
 }
 
 /* Logs the first frame refused in each stream start. */
-static bool cvf_jpeg_reject(cvf_ctx_s *ctx, const char *reason) {
+static bool cvf_frame_reject(cvf_ctx_s *ctx, const char *reason) {
   if (!ctx->reject_logged) {
     ctx->reject_logged = true;
-    avbwarn("Video: JPEG refused, %s (logged once a start)", reason);
+    avbwarn("Video: frame refused, %s (logged once a start)", reason);
   }
   return false;
 }
@@ -313,11 +350,11 @@ static bool cvf_jpeg_dqt(cvf_ctx_s *ctx, const uint8_t *body, uint32_t body_len,
     uint8_t precision = body[pos] >> 4;
     uint8_t table_id = body[pos] & 0x0F;
     if (precision != 0)
-      return cvf_jpeg_reject(ctx, "16-bit quantization table");
+      return cvf_frame_reject(ctx, "16-bit quantization table");
     if (table_id > 1)
-      return cvf_jpeg_reject(ctx, "quantization table id above 1");
+      return cvf_frame_reject(ctx, "quantization table id above 1");
     if (pos + 1 + 64 > body_len)
-      return cvf_jpeg_reject(ctx, "short DQT");
+      return cvf_frame_reject(ctx, "short DQT");
     memcpy(jpeg->qtables + 64 * table_id, body + pos + 1, 64);
     *tables_found |= 1u << table_id;
     pos += 1 + 64;
@@ -328,7 +365,7 @@ static bool cvf_jpeg_dqt(cvf_ctx_s *ctx, const uint8_t *body, uint32_t body_len,
 static bool cvf_jpeg_sof0(cvf_ctx_s *ctx, const uint8_t *body, uint32_t body_len,
                           cvf_jpeg_s *jpeg) {
   if (body_len < 6 + 3 * 3 || body[0] != 8 || body[5] != 3)
-    return cvf_jpeg_reject(ctx, "not 8-bit, three components");
+    return cvf_frame_reject(ctx, "not 8-bit, three components");
   uint16_t height = cvf_be16(body + 1);
   uint16_t width = cvf_be16(body + 3);
   const uint8_t *luma = body + 6;
@@ -337,17 +374,17 @@ static bool cvf_jpeg_sof0(cvf_ctx_s *ctx, const uint8_t *body, uint32_t body_len
   else if (luma[1] == 0x21)
     jpeg->type = 0; /* 4:2:2 */
   else
-    return cvf_jpeg_reject(ctx, "luma sampling neither 2x2 nor 2x1");
+    return cvf_frame_reject(ctx, "luma sampling neither 2x2 nor 2x1");
   if (luma[2] != 0)
-    return cvf_jpeg_reject(ctx, "luma not on quantization table 0");
+    return cvf_frame_reject(ctx, "luma not on quantization table 0");
   for (int i = 1; i < 3; i++) {
     const uint8_t *chroma = body + 6 + 3 * i;
     if (chroma[1] != 0x11 || chroma[2] != 1)
-      return cvf_jpeg_reject(ctx, "chroma not 1x1 on quantization table 1");
+      return cvf_frame_reject(ctx, "chroma not 1x1 on quantization table 1");
   }
   if (width != ctx->source.width || height != ctx->source.height ||
       jpeg->type != ctx->source.mjpeg_type)
-    return cvf_jpeg_reject(ctx, "size or sampling not the stream format's");
+    return cvf_frame_reject(ctx, "size or sampling not the stream format's");
   return true;
 }
 
@@ -380,15 +417,15 @@ static void cvf_jpeg_dht(cvf_ctx_s *ctx, const uint8_t *body,
 static bool cvf_jpeg_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
                            cvf_jpeg_s *jpeg) {
   if (length < 4 || data[0] != 0xFF || data[1] != 0xD8)
-    return cvf_jpeg_reject(ctx, "no SOI");
+    return cvf_frame_reject(ctx, "no SOI");
   uint32_t tables_found = 0;
   bool sof_found = false;
   size_t pos = 2;
   for (;;) {
     if (pos + 4 > length)
-      return cvf_jpeg_reject(ctx, "ends before its scan");
+      return cvf_frame_reject(ctx, "ends before its scan");
     if (data[pos] != 0xFF)
-      return cvf_jpeg_reject(ctx, "marker expected");
+      return cvf_frame_reject(ctx, "marker expected");
     uint8_t marker = data[pos + 1];
     if (marker == 0xFF) {
       pos++; /* fill byte */
@@ -396,7 +433,7 @@ static bool cvf_jpeg_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
     }
     uint32_t segment_len = cvf_be16(data + pos + 2);
     if (segment_len < 2 || pos + 2 + segment_len > length)
-      return cvf_jpeg_reject(ctx, "segment runs past the end");
+      return cvf_frame_reject(ctx, "segment runs past the end");
     const uint8_t *body = data + pos + 4;
     uint32_t body_len = segment_len - 2;
     if (marker == 0xDB) {
@@ -408,20 +445,20 @@ static bool cvf_jpeg_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
       sof_found = true;
     } else if (marker >= 0xC1 && marker <= 0xCF && marker != 0xC4 &&
                marker != 0xC8 && marker != 0xCC) {
-      return cvf_jpeg_reject(ctx, "not baseline");
+      return cvf_frame_reject(ctx, "not baseline");
     } else if (marker == 0xC4) {
       cvf_jpeg_dht(ctx, body, body_len);
     } else if (marker == 0xDD) {
       if (body_len >= 2 && cvf_be16(body) != 0)
-        return cvf_jpeg_reject(ctx, "restart markers (DRI)");
+        return cvf_frame_reject(ctx, "restart markers (DRI)");
     } else if (marker == 0xDA) {
       /* Y on DC/AC tables 0, Cb and Cr on 1, as RFC 2435 decodes. */
       if (body_len < 1 + 3 * 2 || body[0] != 3 || body[2] != 0x00 ||
           body[4] != 0x11 || body[6] != 0x11)
-        return cvf_jpeg_reject(ctx, "scan not three components on the "
+        return cvf_frame_reject(ctx, "scan not three components on the "
                                     "standard Huffman tables");
       if (!sof_found || tables_found != 0x3)
-        return cvf_jpeg_reject(ctx, "no SOF0 or quantization tables 0 and 1 "
+        return cvf_frame_reject(ctx, "no SOF0 or quantization tables 0 and 1 "
                                     "before the scan");
       pos += 2 + segment_len;
       break;
@@ -433,7 +470,7 @@ static bool cvf_jpeg_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
          !(data[end - 2] == 0xFF && data[end - 1] == 0xD9))
     end--;
   if (end < pos + 2 || data[end - 2] != 0xFF || data[end - 1] != 0xD9)
-    return cvf_jpeg_reject(ctx, "no EOI");
+    return cvf_frame_reject(ctx, "no EOI");
   jpeg->scan_offset = (uint32_t)pos;
   jpeg->scan_len = (uint32_t)(end - 2 - pos);
   return true;
@@ -443,6 +480,62 @@ static bool cvf_jpeg_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
 
 /* gPTP time at esp_timer time esp_us, from one ptpd_now() read between
  * two esp_timer reads (the narrowest of a few). */
+/* An Annex B access unit's NAL units: each start code (00 00 01, or 00 00
+ * 00 01) begins one, and a NAL unit ends at the next start code, less any
+ * zero octets before it. The first start code's octets are not kept. */
+static bool cvf_h264_parse(cvf_ctx_s *ctx, const uint8_t *data, size_t length,
+                           cvf_h264_s *au) {
+  au->nal_count = 0;
+  int64_t nal_start = -1;
+  size_t i = 0;
+  while (i + 2 < length) {
+    if (data[i + 2] > 1) {
+      i += 3; /* no start code can end in these three octets */
+      continue;
+    }
+    if (data[i + 2] != 1 || data[i + 1] != 0 || data[i] != 0) {
+      i++;
+      continue;
+    }
+    /* A start code at i: it ends the NAL unit before it. */
+    if (nal_start >= 0) {
+      size_t end = i;
+      while (end > (size_t)nal_start && data[end - 1] == 0)
+        end--;
+      if (end == (size_t)nal_start)
+        return cvf_frame_reject(ctx, "empty H.264 NAL unit");
+      if (au->nal_count == CVF_H264_MAX_NALS)
+        return cvf_frame_reject(ctx, "too many NAL units in an access unit");
+      au->nals[au->nal_count].offset = (uint32_t)nal_start;
+      au->nals[au->nal_count].len = (uint32_t)(end - (size_t)nal_start);
+      au->nal_count++;
+    }
+    nal_start = (int64_t)(i + 3);
+    i += 3;
+  }
+  if (nal_start < 0)
+    return cvf_frame_reject(ctx, "no H.264 start code");
+  size_t end = length;
+  while (end > (size_t)nal_start && data[end - 1] == 0)
+    end--;
+  if (end == (size_t)nal_start)
+    return cvf_frame_reject(ctx, "empty H.264 NAL unit");
+  if (au->nal_count == CVF_H264_MAX_NALS)
+    return cvf_frame_reject(ctx, "too many NAL units in an access unit");
+  au->nals[au->nal_count].offset = (uint32_t)nal_start;
+  au->nals[au->nal_count].len = (uint32_t)(end - (size_t)nal_start);
+  au->nal_count++;
+  /* Offsets from the first NAL unit, the data copied. */
+  au->data_offset = au->nals[0].offset;
+  au->data_len = (uint32_t)(end - au->data_offset);
+  for (uint16_t n = 0; n < au->nal_count; n++) {
+    if (data[au->nals[n].offset] & 0x80)
+      return cvf_frame_reject(ctx, "H.264 forbidden_zero_bit set");
+    au->nals[n].offset -= au->data_offset;
+  }
+  return true;
+}
+
 static bool cvf_gptp_ns_at(int64_t esp_us, uint64_t *gptp_ns) {
   int64_t best_span_us = INT64_MAX;
   int64_t best_mid_us = 0;
@@ -492,7 +585,7 @@ static void cvf_tx_wake(cvf_ctx_s *ctx) {
 esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
                              size_t length, int64_t capture_us,
                              uint32_t flags) {
-  (void)flags; /* every MJPEG frame is a key frame */
+  (void)flags; /* key frames are the encoder's business */
   int64_t entry_us = esp_timer_get_time();
   cvf_ctx_s *ctx = &s_cvf;
   if (!ctx->registered)
@@ -505,10 +598,22 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   ctx->frames_pushed++;
   if (length > ctx->peak_frame_bytes)
     ctx->peak_frame_bytes = (uint32_t)length;
-  cvf_jpeg_s jpeg;
-  if (data == NULL || codec != ctx->codec ||
-      codec != ESP_AVB_VIDEO_CODEC_MJPEG ||
-      !cvf_jpeg_parse(ctx, data, length, &jpeg)) {
+  cvf_jpeg_s jpeg = {0};
+  cvf_h264_s au = {0};
+  uint32_t data_offset = 0, data_len = 0;
+  bool parsed = false;
+  if (data != NULL && codec == ctx->codec) {
+    if (codec == ESP_AVB_VIDEO_CODEC_MJPEG) {
+      parsed = cvf_jpeg_parse(ctx, data, length, &jpeg);
+      data_offset = jpeg.scan_offset;
+      data_len = jpeg.scan_len;
+    } else if (codec == ESP_AVB_VIDEO_CODEC_H264) {
+      parsed = cvf_h264_parse(ctx, data, length, &au);
+      data_offset = au.data_offset;
+      data_len = au.data_len;
+    }
+  }
+  if (!parsed) {
     ctx->dropped_bad++;
     return ESP_ERR_INVALID_ARG;
   }
@@ -518,7 +623,7 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
     return ESP_ERR_INVALID_STATE;
   }
 
-  uint32_t need = cvf_align(sizeof(cvf_frame_s) + jpeg.scan_len);
+  uint32_t need = cvf_align(sizeof(cvf_frame_s) + data_len);
   uint32_t offset = 0;
   if (need > ctx->ring_size / 2 || !cvf_ring_reserve(ctx, need, &offset)) {
     ctx->dropped_full++;
@@ -532,7 +637,7 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
                             ctx->source.frame_interval_us;
   cvf_frame_s *frame = (cvf_frame_s *)(ctx->ring + offset);
   frame->record_len = need;
-  frame->scan_len = jpeg.scan_len;
+  frame->scan_len = data_len;
   frame->presentation_ns =
       capture_ns + (uint64_t)send_budget_us * 1000ULL +
       atomic_load_explicit(&ctx->max_transit_ns, memory_order_relaxed);
@@ -541,8 +646,10 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   frame->type = jpeg.type;
   frame->width = (uint8_t)(ctx->source.width / 8);
   frame->height = (uint8_t)(ctx->source.height / 8);
-  frame->reserved = 0;
+  frame->codec = (uint8_t)codec;
   memcpy(frame->qtables, jpeg.qtables, CVF_QTABLES_LEN);
+  frame->nal_count = au.nal_count;
+  memcpy(frame->nals, au.nals, sizeof(au.nals));
   frame->capture_us = capture_us;
   atomic_store_explicit(&frame->copied, 0, memory_order_relaxed);
   frame->pushed_us = esp_timer_get_time();
@@ -554,13 +661,13 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
    * copy writing to space no other push can take until it returns. */
   cvf_ring_publish(ctx, offset, need);
   cvf_tx_wake(ctx);
-  const uint8_t *scan = data + jpeg.scan_offset;
+  const uint8_t *scan = data + data_offset;
   uint8_t *dst = (uint8_t *)(frame + 1);
   uint32_t copied = 0;
-  while (copied < jpeg.scan_len) {
+  while (copied < data_len) {
     uint32_t chunk = copied == 0 ? CVF_COPY_FIRST_CHUNK : CVF_COPY_CHUNK;
-    if (chunk > jpeg.scan_len - copied)
-      chunk = jpeg.scan_len - copied;
+    if (chunk > data_len - copied)
+      chunk = data_len - copied;
     memcpy(dst + copied, scan + copied, chunk);
     copied += chunk;
     atomic_store_explicit(&frame->copied, copied, memory_order_seq_cst);
@@ -602,6 +709,31 @@ static uint32_t cvf_mjpeg_packet_count(uint32_t scan_len,
   return 1 + (scan_len - first_capacity + capacity - 1) / capacity;
 }
 
+/* H.264: a NAL unit that fits goes whole; a larger one as FU-A fragments,
+ * its header byte folded into each fragment's two FU-A octets. */
+static uint32_t cvf_h264_capacity(uint16_t max_frame_size) {
+  return max_frame_size - CVF_HDR_LEN - CVF_H264_TS_LEN;
+}
+
+static uint32_t cvf_h264_packet_count(const cvf_frame_s *frame,
+                                      uint16_t max_frame_size) {
+  uint32_t capacity = cvf_h264_capacity(max_frame_size);
+  uint32_t fragment = capacity - CVF_FU_A_HDR_LEN;
+  uint32_t count = 0;
+  for (uint16_t n = 0; n < frame->nal_count; n++) {
+    uint32_t len = frame->nals[n].len;
+    count += len <= capacity ? 1 : (len - 1 + fragment - 1) / fragment;
+  }
+  return count;
+}
+
+static uint32_t cvf_frame_packet_count(const cvf_frame_s *frame,
+                                       uint16_t max_frame_size) {
+  return frame->codec == ESP_AVB_VIDEO_CODEC_H264
+             ? cvf_h264_packet_count(frame, max_frame_size)
+             : cvf_mjpeg_packet_count(frame->scan_len, max_frame_size);
+}
+
 /* Time between a frame's packets: spread over CVF_SPREAD_PERCENT of the
  * frame interval, at the TSpec's least gap while another frame waits,
  * and close enough that the last packet goes by its deadline. */
@@ -618,18 +750,58 @@ static uint32_t cvf_frame_gap_us(cvf_ctx_s *ctx, const cvf_frame_s *frame,
   return gap_us < min_gap_us ? min_gap_us : gap_us;
 }
 
-/* Build and send packet packet_index of frame; scan_sent counts the scan
- * octets the earlier packets carried. */
-static void cvf_send_mjpeg_packet(cvf_ctx_s *ctx, const cvf_session_s *session,
-                                  const cvf_frame_s *frame,
-                                  uint32_t packet_index, uint32_t packet_count,
-                                  uint32_t *scan_sent) {
+/* Fill in a packet's per-packet AVTP fields, stream_data_len octets of
+ * stream data already after the CVF header, and send it. */
+static void cvf_transmit(cvf_ctx_s *ctx, const cvf_session_s *session,
+                         const cvf_frame_s *frame, bool last,
+                         uint32_t stream_data_len) {
   uint8_t *packet = ctx->packet;
   uint8_t *avtp = packet + CVF_ETH_HDR_LEN;
-  uint8_t *payload = avtp + CVF_HDR_LEN;
+  uint32_t presentation = (uint32_t)frame->presentation_ns;
+  avtp[2] = ctx->sequence++;
+  avtp[12] = (uint8_t)(presentation >> 24);
+  avtp[13] = (uint8_t)(presentation >> 16);
+  avtp[14] = (uint8_t)(presentation >> 8);
+  avtp[15] = (uint8_t)presentation;
+  avtp[20] = (uint8_t)(stream_data_len >> 8);
+  avtp[21] = (uint8_t)stream_data_len;
+  /* tv and M on a frame's last AVTPDU only (1722-2016 8.4.2.2); every
+   * AVTPDU of a frame carries its presentation time. ptv stays 0. */
+  avtp[1] = (uint8_t)((avtp[1] & ~CVF_TV) | (last ? CVF_TV : 0));
+  avtp[22] = last ? CVF_M : 0;
+  size_t packet_len = CVF_ETH_HDR_LEN + CVF_HDR_LEN + stream_data_len;
+
+  /* AVB Lite unicast transport: one copy per published listener. */
+  eth_addr_t destinations[CONFIG_ESP_AVB_LITE_UNICAST_FANOUT];
+  int destination_count = avb_stream_tx_addrs_snapshot(
+      &ctx->state->output_streams[session->stream_index], destinations);
+  if (destination_count == 0) {
+    memcpy(&destinations[0], session->multicast_da, ETH_ADDR_LEN);
+    destination_count = 1;
+  }
+  for (int copy = 0; copy < destination_count; copy++) {
+    memcpy(packet, &destinations[copy], ETH_ADDR_LEN);
+    esp_err_t sent =
+        avb_net_transmit_raw(session->eth_handle, packet, packet_len);
+    if (sent != ESP_OK) /* one immediate retry, as the audio talker */
+      sent = avb_net_transmit_raw(session->eth_handle, packet, packet_len);
+    if (sent != ESP_OK)
+      ctx->send_failures++;
+  }
+  ctx->packets_sent++;
+  ctx->bytes_sent += packet_len;
+}
+
+/* Build and send MJPEG packet packet_index of frame; the cursor counts the
+ * scan octets the earlier packets carried. */
+static void cvf_send_mjpeg_packet(cvf_ctx_s *ctx, const cvf_session_s *session,
+                                  const cvf_frame_s *frame,
+                                  uint32_t packet_index, bool last,
+                                  cvf_cursor_s *cursor) {
+  uint8_t *payload = ctx->packet + CVF_ETH_HDR_LEN + CVF_HDR_LEN;
   uint32_t capacity =
       session->max_frame_size - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
-  uint32_t offset = *scan_sent;
+  uint32_t offset = cursor->scan_sent;
 
   /* RFC 2435 main header: type-specific 0 (progressive), fragment offset,
    * type, Q, width / 8, height / 8. */
@@ -656,56 +828,74 @@ static void cvf_send_mjpeg_packet(cvf_ctx_s *ctx, const cvf_session_s *session,
   if (chunk > capacity)
     chunk = capacity;
   memcpy(data, (const uint8_t *)(frame + 1) + offset, chunk);
-  *scan_sent = offset + chunk;
-  uint32_t stream_data_len = (uint32_t)(data + chunk - payload);
-
-  uint32_t presentation = (uint32_t)frame->presentation_ns;
-  avtp[2] = ctx->sequence++;
-  avtp[12] = (uint8_t)(presentation >> 24);
-  avtp[13] = (uint8_t)(presentation >> 16);
-  avtp[14] = (uint8_t)(presentation >> 8);
-  avtp[15] = (uint8_t)presentation;
-  avtp[20] = (uint8_t)(stream_data_len >> 8);
-  avtp[21] = (uint8_t)stream_data_len;
-  /* tv and M on a picture's last AVTPDU only (1722-2016 8.4.2.2); every
-   * AVTPDU of a picture carries its presentation time. */
-  bool last = packet_index + 1 == packet_count;
-  avtp[1] = (uint8_t)((avtp[1] & ~CVF_TV) | (last ? CVF_TV : 0));
-  avtp[22] = last ? CVF_M : 0;
-  size_t packet_len = CVF_ETH_HDR_LEN + CVF_HDR_LEN + stream_data_len;
-
-  /* AVB Lite unicast transport: one copy per published listener. */
-  eth_addr_t destinations[CONFIG_ESP_AVB_LITE_UNICAST_FANOUT];
-  int destination_count = avb_stream_tx_addrs_snapshot(
-      &ctx->state->output_streams[session->stream_index], destinations);
-  if (destination_count == 0) {
-    memcpy(&destinations[0], session->multicast_da, ETH_ADDR_LEN);
-    destination_count = 1;
-  }
-  for (int copy = 0; copy < destination_count; copy++) {
-    memcpy(packet, &destinations[copy], ETH_ADDR_LEN);
-    esp_err_t sent =
-        avb_net_transmit_raw(session->eth_handle, packet, packet_len);
-    if (sent != ESP_OK) /* one immediate retry, as the audio talker */
-      sent = avb_net_transmit_raw(session->eth_handle, packet, packet_len);
-    if (sent != ESP_OK)
-      ctx->send_failures++;
-  }
-  ctx->packets_sent++;
-  ctx->bytes_sent += packet_len;
+  cursor->scan_sent = offset + chunk;
+  cvf_transmit(ctx, session, frame, last,
+               (uint32_t)(data + chunk - payload));
 }
 
-/* The scan octets a frame must have copied in before packet packet_index
- * can go (as cvf_send_mjpeg_packet fills it). */
+/* Build and send the next H.264 packet of frame at the cursor: a whole
+ * NAL unit (single NAL unit packet) or its next FU-A fragment. */
+static void cvf_send_h264_packet(cvf_ctx_s *ctx, const cvf_session_s *session,
+                                 const cvf_frame_s *frame, bool last,
+                                 cvf_cursor_s *cursor) {
+  uint8_t *payload = ctx->packet + CVF_ETH_HDR_LEN + CVF_HDR_LEN;
+  /* h264_timestamp: not valid (ptv 0); avtp_timestamp has the time. */
+  memset(payload, 0, CVF_H264_TS_LEN);
+  uint8_t *data = payload + CVF_H264_TS_LEN;
+  uint32_t capacity = cvf_h264_capacity(session->max_frame_size);
+  const cvf_nal_s *nal = &frame->nals[cursor->nal];
+  const uint8_t *bytes = (const uint8_t *)(frame + 1) + nal->offset;
+  uint32_t length;
+  if (nal->len <= capacity) {
+    memcpy(data, bytes, nal->len);
+    length = nal->len;
+    cursor->nal++;
+    cursor->nal_pos = 0;
+  } else {
+    /* FU-A: indicator (F, NRI, type 28), header (S, E, the NAL type),
+     * then the next octets after the NAL header byte. */
+    uint32_t remaining = nal->len - 1 - cursor->nal_pos;
+    uint32_t chunk = capacity - CVF_FU_A_HDR_LEN;
+    if (chunk > remaining)
+      chunk = remaining;
+    data[0] = (uint8_t)((bytes[0] & 0xE0) | CVF_NAL_TYPE_FU_A);
+    data[1] = (uint8_t)((cursor->nal_pos == 0 ? 0x80 : 0) |
+                        (chunk == remaining ? 0x40 : 0) | (bytes[0] & 0x1F));
+    memcpy(data + CVF_FU_A_HDR_LEN, bytes + 1 + cursor->nal_pos, chunk);
+    length = CVF_FU_A_HDR_LEN + chunk;
+    cursor->nal_pos += chunk;
+    if (chunk == remaining) {
+      cursor->nal++;
+      cursor->nal_pos = 0;
+    }
+  }
+  cvf_transmit(ctx, session, frame, last, CVF_H264_TS_LEN + length);
+}
+
+/* The octets a frame must have copied in before its next packet can go
+ * (as the send functions fill it). */
 static uint32_t cvf_packet_scan_end(const cvf_session_s *session,
                                     const cvf_frame_s *frame,
                                     uint32_t packet_index,
-                                    uint32_t scan_sent) {
+                                    const cvf_cursor_s *cursor) {
+  if (frame->codec == ESP_AVB_VIDEO_CODEC_H264) {
+    if (cursor->nal >= frame->nal_count)
+      return frame->scan_len;
+    const cvf_nal_s *nal = &frame->nals[cursor->nal];
+    uint32_t capacity = cvf_h264_capacity(session->max_frame_size);
+    if (nal->len <= capacity)
+      return nal->offset + nal->len;
+    uint32_t remaining = nal->len - 1 - cursor->nal_pos;
+    uint32_t chunk = capacity - CVF_FU_A_HDR_LEN;
+    if (chunk > remaining)
+      chunk = remaining;
+    return nal->offset + 1 + cursor->nal_pos + chunk;
+  }
   uint32_t capacity =
       session->max_frame_size - CVF_HDR_LEN - CVF_RFC2435_HDR_LEN;
   if (packet_index == 0)
     capacity -= CVF_QTABLE_HDR_LEN + CVF_QTABLES_LEN;
-  uint32_t end = scan_sent + capacity;
+  uint32_t end = cursor->scan_sent + capacity;
   return end > frame->scan_len ? frame->scan_len : end;
 }
 
@@ -714,7 +904,8 @@ static void cvf_tx_task(void *arg) {
   cvf_session_s session = {0};
   uint32_t session_serial = 0;
   cvf_frame_s *frame = NULL; /* the frame being sent */
-  uint32_t packet_index = 0, packet_count = 0, scan_sent = 0;
+  uint32_t packet_index = 0, packet_count = 0;
+  cvf_cursor_s cursor = {0};
   uint32_t gap_us = 0;
   int64_t next_tx_us = 0, last_tx_us = 0, frame_first_us = 0;
 
@@ -752,8 +943,7 @@ static void cvf_tx_task(void *arg) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CVF_IDLE_WAIT_MS));
         continue;
       }
-      packet_count =
-          cvf_mjpeg_packet_count(frame->scan_len, session.max_frame_size);
+      packet_count = cvf_frame_packet_count(frame, session.max_frame_size);
       int64_t first_us = now_us;
       if (last_tx_us && first_us < last_tx_us + session.min_gap_us)
         first_us = last_tx_us + session.min_gap_us;
@@ -772,13 +962,13 @@ static void cvf_tx_task(void *arg) {
                                 session.min_gap_us);
       next_tx_us = first_us;
       packet_index = 0;
-      scan_sent = 0;
+      memset(&cursor, 0, sizeof(cursor));
     }
 
     /* The push copies the scan in behind the send: wait for this
      * packet's octets, woken as each chunk lands. */
     uint32_t want = cvf_packet_scan_end(&session, frame, packet_index,
-                                        scan_sent);
+                                        &cursor);
     if (atomic_load_explicit(&frame->copied, memory_order_seq_cst) < want) {
       atomic_store_explicit(&ctx->tx_wants_data, true, memory_order_seq_cst);
       if (atomic_load_explicit(&frame->copied, memory_order_seq_cst) < want)
@@ -806,8 +996,12 @@ static void cvf_tx_task(void *arg) {
     }
     if (now_us - send_at_us > (int64_t)ctx->wake_late_max_us)
       ctx->wake_late_max_us = (uint32_t)(now_us - send_at_us);
-    cvf_send_mjpeg_packet(ctx, &session, frame, packet_index, packet_count,
-                          &scan_sent);
+    bool last = packet_index + 1 == packet_count;
+    if (frame->codec == ESP_AVB_VIDEO_CODEC_H264)
+      cvf_send_h264_packet(ctx, &session, frame, last, &cursor);
+    else
+      cvf_send_mjpeg_packet(ctx, &session, frame, packet_index, last,
+                            &cursor);
     last_tx_us = now_us;
     if (packet_index == 0)
       frame_first_us = now_us;
@@ -845,18 +1039,34 @@ static void cvf_mjpeg_format(const esp_avb_video_source_t *source,
   format->cvf.height = (uint8_t)(source->height / 8);
 }
 
+/* H.264 (0x0302010000000000): size and rate come from the SPS. */
+static void cvf_h264_format(avtp_stream_format_s *format) {
+  memset(format, 0, sizeof(*format));
+  format->cvf.subtype = avtp_subtype_cvf;
+  format->cvf.format = AVTP_CVF_FORMAT_RFC;
+  format->cvf.format_subtype = AVTP_CVF_FORMAT_SUBTYPE_H264;
+}
+
+static const char *cvf_codec_name(esp_avb_video_codec_t codec) {
+  return codec == ESP_AVB_VIDEO_CODEC_H264 ? "H.264" : "MJPEG";
+}
+
 esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   cvf_ctx_s *ctx = &s_cvf;
   if (source == NULL)
     return ESP_ERR_INVALID_ARG;
   if (ctx->registered || s_state != NULL)
     return ESP_ERR_INVALID_STATE;
-  if (source->codec != ESP_AVB_VIDEO_CODEC_MJPEG ||
-      source->codecs != ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_MJPEG))
+  /* One codec per source: MJPEG or H.264. */
+  bool mjpeg = source->codec == ESP_AVB_VIDEO_CODEC_MJPEG;
+  if ((!mjpeg && source->codec != ESP_AVB_VIDEO_CODEC_H264) ||
+      source->codecs != ESP_AVB_VIDEO_CODEC_BIT(source->codec))
     return ESP_ERR_NOT_SUPPORTED;
-  if (source->width == 0 || source->width % 8 || source->width > 2040 ||
-      source->height == 0 || source->height % 8 || source->height > 2040 ||
-      source->mjpeg_type > 1 || source->frame_interval_us == 0)
+  if (source->width == 0 || source->height == 0 ||
+      source->frame_interval_us == 0 ||
+      (mjpeg && (source->width % 8 || source->width > 2040 ||
+                 source->height % 8 || source->height > 2040 ||
+                 source->mjpeg_type > 1)))
     return ESP_ERR_INVALID_ARG;
 
   ctx->ring_size = CONFIG_ESP_AVB_VIDEO_QUEUE_KB * 1024;
@@ -867,7 +1077,10 @@ esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   ctx->source = *source;
   ctx->codec = source->codec;
   atomic_store(&ctx->interval_us, source->frame_interval_us);
-  cvf_mjpeg_format(source, &ctx->formats[0]);
+  if (mjpeg)
+    cvf_mjpeg_format(source, &ctx->formats[0]);
+  else
+    cvf_h264_format(&ctx->formats[0]);
   ctx->format_count = 1;
 
   /* Core 1, below the audio talker, which does not stream with it. */
@@ -905,9 +1118,9 @@ esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   /* The stream path reads PSRAM, which faults while the flash is erased. */
   esp_avb_fw_keep_streams_paused();
   const uint8_t *word = (const uint8_t *)&ctx->formats[0];
-  avbinfo("Video: MJPEG source %ux%u, %lu us frames, stream format "
+  avbinfo("Video: %s source %ux%u, %lu us frames, stream format "
           "%02x%02x%02x%02x%02x%02x%02x%02x, %lu KB queue",
-          source->width, source->height,
+          cvf_codec_name(source->codec), source->width, source->height,
           (unsigned long)source->frame_interval_us, word[0], word[1], word[2],
           word[3], word[4], word[5], word[6], word[7],
           (unsigned long)(ctx->ring_size / 1024));
@@ -974,10 +1187,13 @@ int avb_cvf_start(avb_state_s *state, uint16_t index) {
   avb_talker_stream_s *stream = &state->output_streams[index];
   if (!ctx->registered || ctx->task == NULL)
     return ERROR;
+  uint8_t want_subtype = ctx->codec == ESP_AVB_VIDEO_CODEC_H264
+                             ? AVTP_CVF_FORMAT_SUBTYPE_H264
+                             : AVTP_CVF_FORMAT_SUBTYPE_MJPEG;
   if (stream->stream_format.cvf.subtype != avtp_subtype_cvf ||
-      stream->stream_format.cvf.format_subtype !=
-          AVTP_CVF_FORMAT_SUBTYPE_MJPEG) {
-    avberr("Video: stream out %u has no MJPEG format", index);
+      stream->stream_format.cvf.format_subtype != want_subtype) {
+    avberr("Video: stream out %u has no %s format", index,
+           cvf_codec_name(ctx->codec));
     return ERROR;
   }
   if (avb_net_failover_wifi()) {
@@ -1029,9 +1245,10 @@ int avb_cvf_start(avb_state_s *state, uint16_t index) {
   atomic_store_explicit(&ctx->streaming, true, memory_order_release);
   ctx->starts++;
   xTaskNotifyGive(ctx->task);
-  avbinfo("Video: stream out %u started, MJPEG, %u-octet AVTPDUs at least "
+  avbinfo("Video: stream out %u started, %s, %u-octet AVTPDUs at least "
           "%u us apart",
-          index, session.max_frame_size, session.min_gap_us);
+          index, cvf_codec_name(ctx->codec), session.max_frame_size,
+          session.min_gap_us);
   return OK;
 }
 
