@@ -4177,12 +4177,20 @@ uint16_t avb_compute_tspec_max_interval_frames(avb_state_s *state,
         frames = 1;
     }
   }
-#ifdef CONFIG_ESP_AVB_ROLE_ENDPOINT_WIRELESS
   /* A wireless talker's frames reach the wire in bursts after the Wi-Fi
    * hop. Reserved at exactly its rate, a burst never drains from the
    * bridge's pacer or a downstream shaper; reserving twice the rate
-   * lets each queue catch up. */
+   * lets each queue catch up. A wired talker that can fail over takes
+   * the same hop with its Class B streams (Class A stays wired): at its
+   * wired rate the bridge's pacer held a standing 16 ms queue on Wi-Fi.
+   * It reserves twice on both paths: doubled only on Wi-Fi, the changed
+   * TSpec was reserved afresh at each failover and stopped the stream
+   * 1.6 s longer. */
+#if defined(CONFIG_ESP_AVB_ROLE_ENDPOINT_WIRELESS)
   frames *= 2;
+#elif defined(CONFIG_ESP_AVB_WIFI_FAILOVER)
+  if (state->output_streams[index].stream_info_flags.class_b)
+    frames *= 2;
 #endif
   return (uint16_t)frames;
 }
