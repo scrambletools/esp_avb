@@ -294,25 +294,52 @@ typedef enum {
 /* esp_avb_video_push flags. */
 #define ESP_AVB_VIDEO_FLAG_KEY_FRAME 0x01 /* decodes alone (every MJPEG frame) */
 
+/* A capture mode a source offers: its frame size and rate. */
+typedef struct {
+  uint16_t width;             /* pixels; MJPEG: a multiple of 8 up to 2040 */
+  uint16_t height;            /* pixels, a different one for each mode */
+  uint32_t frame_interval_us; /* nominal time between frames */
+  /* Longest time from capture to the push, for each codec
+   * (esp_avb_video_codec_t). */
+  uint32_t latency_us[2];
+} esp_avb_video_mode_t;
+
+#define ESP_AVB_VIDEO_MAX_MODES 8
+
 typedef struct {
   uint32_t codecs;             /* ESP_AVB_VIDEO_CODEC_BIT() of each codec offered */
   esp_avb_video_codec_t codec; /* the codec the source starts in */
+  /* With modes NULL, the source's one mode: */
   uint16_t width;              /* pixels; MJPEG: a multiple of 8 up to 2040 */
   uint16_t height;             /* pixels; MJPEG: a multiple of 8 up to 2040 */
   uint8_t mjpeg_type;          /* RFC 2435 type: 1 for 4:2:0, 0 for 4:2:2 */
   uint32_t frame_interval_us;  /* nominal time between frames */
   uint32_t latency_us;         /* longest time from capture to the push */
-  /* Switch the encoder to another offered codec; NULL with one codec. */
+  /* Switch the encoder to another offered codec, with one mode; NULL with
+   * one codec. */
   esp_err_t (*set_codec)(esp_avb_video_codec_t codec, void *context);
   /* Asks for a key frame soon, after a frame was dropped; may be NULL. */
   void (*want_keyframe)(void *context);
   void *context;
+  /* Several modes, up to ESP_AVB_VIDEO_MAX_MODES (the table is copied):
+   * MJPEG then lists one stream format per mode, H.264 one for all, and a
+   * "Video size" CONTROL picks the mode by its height. NULL for the one
+   * mode above. */
+  const esp_avb_video_mode_t *modes;
+  uint8_t mode_count;
+  uint8_t mode; /* the mode the source starts in */
+  /* Switch codec and mode, called from the AVB task while the stream is
+   * stopped; the source may finish switching after it returns (frames of
+   * the old codec or size meanwhile are dropped). Needed with more than
+   * one mode, and then used instead of set_codec. */
+  esp_err_t (*set_mode)(esp_avb_video_codec_t codec, uint8_t mode,
+                        void *context);
 } esp_avb_video_source_t;
 
 /* Register the video source, before avb_start: Stream Output 2 exists
- * only with one. A source offers one codec, MJPEG or H.264
- * (ESP_ERR_NOT_SUPPORTED otherwise). ESP_ERR_NO_MEM when the frame queue
- * cannot be had. */
+ * only with one. A source offers MJPEG, H.264 or both
+ * (ESP_ERR_NOT_SUPPORTED otherwise), in one or more modes.
+ * ESP_ERR_NO_MEM when the frame queue cannot be had. */
 esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source);
 
 /* Queue one encoded frame, a baseline JPEG or an H.264 Annex B access

@@ -184,7 +184,13 @@ typedef struct {
   bool registered;
   esp_avb_video_source_t source;
   volatile esp_avb_video_codec_t codec;
-  avtp_stream_format_s formats[1];
+  /* The source's modes and the one it runs in (written by the AVB task
+   * while the stream is stopped). */
+  esp_avb_video_mode_t modes[ESP_AVB_VIDEO_MAX_MODES];
+  uint8_t mode_count;
+  volatile uint8_t mode;
+  /* MJPEG's format for each mode, then H.264's. */
+  avtp_stream_format_s formats[ESP_AVB_VIDEO_MAX_MODES + 1];
   size_t format_count;
 
   /* Ring: the producer (esp_avb_video_push) owns write_pos, the TX task
@@ -388,7 +394,8 @@ static bool cvf_jpeg_sof0(cvf_ctx_s *ctx, const uint8_t *body, uint32_t body_len
     if (chroma[1] != 0x11 || chroma[2] != 1)
       return cvf_frame_reject(ctx, "chroma not 1x1 on quantization table 1");
   }
-  if (width != ctx->source.width || height != ctx->source.height ||
+  const esp_avb_video_mode_t *mode = &ctx->modes[ctx->mode];
+  if (width != mode->width || height != mode->height ||
       jpeg->type != ctx->source.mjpeg_type)
     return cvf_frame_reject(ctx, "size or sampling not the stream format's");
   return true;
@@ -568,7 +575,7 @@ static bool cvf_gptp_ns_at(int64_t esp_us, uint64_t *gptp_ns) {
 /* The source's frame interval as its capture times show it, for the
  * pacing (a sensor mode runs off its nominal rate: 32.4 fps for "30"). */
 static void cvf_note_capture(cvf_ctx_s *ctx, int64_t capture_us) {
-  int64_t nominal_us = ctx->source.frame_interval_us;
+  int64_t nominal_us = ctx->modes[ctx->mode].frame_interval_us;
   if (ctx->last_capture_us) {
     int64_t delta_us = capture_us - ctx->last_capture_us;
     if (delta_us >= nominal_us / 2 && delta_us <= nominal_us * 2) {
@@ -646,8 +653,8 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   }
   /* Presentation: capture, the encode (latency), one frame interval to
    * send it, and the network's max transit time. */
-  uint32_t send_budget_us = ctx->source.latency_us +
-                            ctx->source.frame_interval_us;
+  const esp_avb_video_mode_t *mode = &ctx->modes[ctx->mode];
+  uint32_t send_budget_us = mode->latency_us[codec] + mode->frame_interval_us;
   cvf_frame_s *frame = (cvf_frame_s *)(ctx->ring + offset);
   frame->record_len = need;
   frame->scan_len = data_len;
@@ -657,8 +664,8 @@ esp_err_t esp_avb_video_push(esp_avb_video_codec_t codec, const uint8_t *data,
   frame->deadline_us = capture_us + send_budget_us;
   frame->jpeg_len = (uint32_t)length;
   frame->type = jpeg.type;
-  frame->width = (uint8_t)(ctx->source.width / 8);
-  frame->height = (uint8_t)(ctx->source.height / 8);
+  frame->width = (uint8_t)(mode->width / 8);
+  frame->height = (uint8_t)(mode->height / 8);
   frame->codec = (uint8_t)codec;
   memcpy(frame->qtables, jpeg.qtables, CVF_QTABLES_LEN);
   frame->nal_count = au.nal_count;
@@ -1049,16 +1056,17 @@ static void cvf_tx_task(void *arg) {
 
 /* ===== Registration and formats ===== */
 
-static void cvf_mjpeg_format(const esp_avb_video_source_t *source,
+static void cvf_mjpeg_format(uint8_t mjpeg_type,
+                             const esp_avb_video_mode_t *mode,
                              avtp_stream_format_s *format) {
   memset(format, 0, sizeof(*format));
   format->cvf.subtype = avtp_subtype_cvf;
   format->cvf.format = AVTP_CVF_FORMAT_RFC;
   format->cvf.format_subtype = AVTP_CVF_FORMAT_SUBTYPE_MJPEG;
   format->cvf.progressive = 1;
-  format->cvf.type = source->mjpeg_type;
-  format->cvf.width = (uint8_t)(source->width / 8);
-  format->cvf.height = (uint8_t)(source->height / 8);
+  format->cvf.type = mjpeg_type;
+  format->cvf.width = (uint8_t)(mode->width / 8);
+  format->cvf.height = (uint8_t)(mode->height / 8);
 }
 
 /* H.264 (0x0302010000000000): size and rate come from the SPS. */
@@ -1073,23 +1081,77 @@ static const char *cvf_codec_name(esp_avb_video_codec_t codec) {
   return codec == ESP_AVB_VIDEO_CODEC_H264 ? "H.264" : "MJPEG";
 }
 
+/* The current codec and mode's stream format. */
+static void cvf_current_format(const cvf_ctx_s *ctx,
+                               avtp_stream_format_s *format) {
+  if (ctx->codec == ESP_AVB_VIDEO_CODEC_H264)
+    cvf_h264_format(format);
+  else
+    cvf_mjpeg_format(ctx->source.mjpeg_type, &ctx->modes[ctx->mode], format);
+}
+
+/* Checks a source's codecs and modes; with modes NULL its one mode is
+ * made from the single-mode fields into *single. */
+static esp_err_t cvf_check_source(const esp_avb_video_source_t *source,
+                                  esp_avb_video_mode_t *single,
+                                  const esp_avb_video_mode_t **modes,
+                                  uint8_t *mode_count) {
+  const uint32_t known = ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_MJPEG) |
+                         ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_H264);
+  if ((source->codec != ESP_AVB_VIDEO_CODEC_MJPEG &&
+       source->codec != ESP_AVB_VIDEO_CODEC_H264) ||
+      (source->codecs & ~known) ||
+      !(source->codecs & ESP_AVB_VIDEO_CODEC_BIT(source->codec)))
+    return ESP_ERR_NOT_SUPPORTED;
+  bool mjpeg = source->codecs & ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_MJPEG);
+  bool both = source->codecs == known;
+  if (source->modes == NULL) {
+    *single = (esp_avb_video_mode_t){
+        .width = source->width,
+        .height = source->height,
+        .frame_interval_us = source->frame_interval_us,
+        .latency_us = {source->latency_us, source->latency_us}};
+    *modes = single;
+    *mode_count = 1;
+  } else {
+    *modes = source->modes;
+    *mode_count = source->mode_count;
+  }
+  uint8_t start = source->modes == NULL ? 0 : source->mode;
+  if (*mode_count == 0 || *mode_count > ESP_AVB_VIDEO_MAX_MODES ||
+      start >= *mode_count || (mjpeg && source->mjpeg_type > 1))
+    return ESP_ERR_INVALID_ARG;
+  /* Switching needs the source's help: set_mode for another mode,
+   * set_mode or set_codec for the other codec. */
+  if ((*mode_count > 1 && source->set_mode == NULL) ||
+      (both && source->set_mode == NULL && source->set_codec == NULL))
+    return ESP_ERR_INVALID_ARG;
+  for (uint8_t i = 0; i < *mode_count; i++) {
+    const esp_avb_video_mode_t *mode = &(*modes)[i];
+    if (mode->width == 0 || mode->height == 0 || mode->frame_interval_us == 0 ||
+        (mjpeg && (mode->width % 8 || mode->width > 2040 ||
+                   mode->height % 8 || mode->height > 2040)))
+      return ESP_ERR_INVALID_ARG;
+    /* The Video size CONTROL tells modes apart by height. */
+    for (uint8_t j = 0; j < i; j++)
+      if ((*modes)[j].height == mode->height)
+        return ESP_ERR_INVALID_ARG;
+  }
+  return ESP_OK;
+}
+
 esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   cvf_ctx_s *ctx = &s_cvf;
   if (source == NULL)
     return ESP_ERR_INVALID_ARG;
   if (ctx->registered || s_state != NULL)
     return ESP_ERR_INVALID_STATE;
-  /* One codec per source: MJPEG or H.264. */
-  bool mjpeg = source->codec == ESP_AVB_VIDEO_CODEC_MJPEG;
-  if ((!mjpeg && source->codec != ESP_AVB_VIDEO_CODEC_H264) ||
-      source->codecs != ESP_AVB_VIDEO_CODEC_BIT(source->codec))
-    return ESP_ERR_NOT_SUPPORTED;
-  if (source->width == 0 || source->height == 0 ||
-      source->frame_interval_us == 0 ||
-      (mjpeg && (source->width % 8 || source->width > 2040 ||
-                 source->height % 8 || source->height > 2040 ||
-                 source->mjpeg_type > 1)))
-    return ESP_ERR_INVALID_ARG;
+  esp_avb_video_mode_t single;
+  const esp_avb_video_mode_t *modes;
+  uint8_t mode_count;
+  esp_err_t check = cvf_check_source(source, &single, &modes, &mode_count);
+  if (check != ESP_OK)
+    return check;
 
   ctx->ring_size = CONFIG_ESP_AVB_VIDEO_QUEUE_KB * 1024;
   ctx->ring = heap_caps_malloc(ctx->ring_size,
@@ -1097,13 +1159,20 @@ esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   if (ctx->ring == NULL)
     return ESP_ERR_NO_MEM;
   ctx->source = *source;
+  ctx->source.modes = NULL; /* copied below */
   ctx->codec = source->codec;
-  atomic_store(&ctx->interval_us, source->frame_interval_us);
-  if (mjpeg)
-    cvf_mjpeg_format(source, &ctx->formats[0]);
-  else
-    cvf_h264_format(&ctx->formats[0]);
-  ctx->format_count = 1;
+  memcpy(ctx->modes, modes, mode_count * sizeof(*modes));
+  ctx->mode_count = mode_count;
+  ctx->mode = source->modes == NULL ? 0 : source->mode;
+  atomic_store(&ctx->interval_us, ctx->modes[ctx->mode].frame_interval_us);
+  size_t count = 0;
+  if (source->codecs & ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_MJPEG))
+    for (uint8_t i = 0; i < mode_count; i++)
+      cvf_mjpeg_format(source->mjpeg_type, &ctx->modes[i],
+                       &ctx->formats[count++]);
+  if (source->codecs & ESP_AVB_VIDEO_CODEC_BIT(ESP_AVB_VIDEO_CODEC_H264))
+    cvf_h264_format(&ctx->formats[count++]);
+  ctx->format_count = count;
 
   /* Core 1, below the audio talker, which does not stream with it. */
   TaskHandle_t task = NULL;
@@ -1139,12 +1208,17 @@ esp_err_t esp_avb_video_register(const esp_avb_video_source_t *source) {
   ctx->registered = true;
   /* The stream path reads PSRAM, which faults while the flash is erased. */
   esp_avb_fw_keep_streams_paused();
-  const uint8_t *word = (const uint8_t *)&ctx->formats[0];
+  avtp_stream_format_s current;
+  cvf_current_format(ctx, &current);
+  const uint8_t *word = (const uint8_t *)&current;
+  const esp_avb_video_mode_t *mode = &ctx->modes[ctx->mode];
   avbinfo("Video: %s source %ux%u, %lu us frames, stream format "
-          "%02x%02x%02x%02x%02x%02x%02x%02x, %lu KB queue",
-          cvf_codec_name(source->codec), source->width, source->height,
-          (unsigned long)source->frame_interval_us, word[0], word[1], word[2],
+          "%02x%02x%02x%02x%02x%02x%02x%02x, %u formats in %u modes, "
+          "%lu KB queue",
+          cvf_codec_name(source->codec), mode->width, mode->height,
+          (unsigned long)mode->frame_interval_us, word[0], word[1], word[2],
           word[3], word[4], word[5], word[6], word[7],
+          (unsigned)ctx->format_count, (unsigned)ctx->mode_count,
           (unsigned long)(ctx->ring_size / 1024));
   return ESP_OK;
 }
@@ -1184,22 +1258,71 @@ bool avb_cvf_format_supported(const avtp_stream_format_s *format) {
   return false;
 }
 
+/* Moves the source to codec and mode, the stream stopped (AVB task). */
+static esp_err_t cvf_switch(cvf_ctx_s *ctx, esp_avb_video_codec_t codec,
+                            uint8_t mode) {
+  if (codec == ctx->codec && mode == ctx->mode)
+    return ESP_OK;
+  if (atomic_load(&ctx->streaming))
+    return ESP_ERR_INVALID_STATE;
+  esp_err_t err = ESP_ERR_NOT_SUPPORTED;
+  if (ctx->source.set_mode != NULL)
+    err = ctx->source.set_mode(codec, mode, ctx->source.context);
+  else if (mode == ctx->mode && ctx->source.set_codec != NULL)
+    err = ctx->source.set_codec(codec, ctx->source.context);
+  if (err != ESP_OK)
+    return err;
+  ctx->codec = codec;
+  if (mode != ctx->mode) {
+    ctx->mode = mode;
+    /* Pacing starts from the new mode's nominal rate. */
+    atomic_store(&ctx->interval_us, ctx->modes[mode].frame_interval_us);
+  }
+  const esp_avb_video_mode_t *now = &ctx->modes[mode];
+  avbinfo("Video: source now %s %ux%u, %lu us frames", cvf_codec_name(codec),
+          now->width, now->height, (unsigned long)now->frame_interval_us);
+  return ESP_OK;
+}
+
 esp_err_t avb_cvf_select_format(const avtp_stream_format_s *format) {
   cvf_ctx_s *ctx = &s_cvf;
   if (!avb_cvf_format_supported(format))
     return ESP_ERR_NOT_SUPPORTED;
-  esp_avb_video_codec_t codec =
-      format->cvf.format_subtype == AVTP_CVF_FORMAT_SUBTYPE_H264
-          ? ESP_AVB_VIDEO_CODEC_H264
-          : ESP_AVB_VIDEO_CODEC_MJPEG;
-  if (codec == ctx->codec)
-    return ESP_OK;
-  if (ctx->source.set_codec == NULL)
-    return ESP_ERR_NOT_SUPPORTED;
-  esp_err_t err = ctx->source.set_codec(codec, ctx->source.context);
-  if (err == ESP_OK)
-    ctx->codec = codec;
-  return err;
+  /* H.264 keeps the mode (its size is in the stream's SPS); an MJPEG
+   * format names its mode by size. */
+  if (format->cvf.format_subtype == AVTP_CVF_FORMAT_SUBTYPE_H264)
+    return cvf_switch(ctx, ESP_AVB_VIDEO_CODEC_H264, ctx->mode);
+  for (uint8_t i = 0; i < ctx->mode_count; i++) {
+    if (format->cvf.width == ctx->modes[i].width / 8 &&
+        format->cvf.height == ctx->modes[i].height / 8)
+      return cvf_switch(ctx, ESP_AVB_VIDEO_CODEC_MJPEG, i);
+  }
+  return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t avb_cvf_select_mode(uint8_t mode) {
+  cvf_ctx_s *ctx = &s_cvf;
+  if (!ctx->registered || mode >= ctx->mode_count)
+    return ESP_ERR_INVALID_ARG;
+  return cvf_switch(ctx, ctx->codec, mode);
+}
+
+size_t avb_cvf_modes(const esp_avb_video_mode_t **modes) {
+  *modes = s_cvf.modes;
+  return s_cvf.registered ? s_cvf.mode_count : 0;
+}
+
+uint8_t avb_cvf_mode(void) { return s_cvf.mode; }
+
+uint8_t avb_cvf_start_mode(void) {
+  return s_cvf.source.mode < s_cvf.mode_count ? s_cvf.source.mode : 0;
+}
+
+bool avb_cvf_current_format(avtp_stream_format_s *format) {
+  if (!s_cvf.registered)
+    return false;
+  cvf_current_format(&s_cvf, format);
+  return true;
 }
 
 /* ===== Start and stop (AVB task) ===== */
@@ -1209,13 +1332,12 @@ int avb_cvf_start(avb_state_s *state, uint16_t index) {
   avb_talker_stream_s *stream = &state->output_streams[index];
   if (!ctx->registered || ctx->task == NULL)
     return ERROR;
-  uint8_t want_subtype = ctx->codec == ESP_AVB_VIDEO_CODEC_H264
-                             ? AVTP_CVF_FORMAT_SUBTYPE_H264
-                             : AVTP_CVF_FORMAT_SUBTYPE_MJPEG;
-  if (stream->stream_format.cvf.subtype != avtp_subtype_cvf ||
-      stream->stream_format.cvf.format_subtype != want_subtype) {
-    avberr("Video: stream out %u has no %s format", index,
-           cvf_codec_name(ctx->codec));
+  avtp_stream_format_s want;
+  cvf_current_format(ctx, &want);
+  if (memcmp(&stream->stream_format, &want, sizeof(want)) != 0) {
+    const esp_avb_video_mode_t *mode = &ctx->modes[ctx->mode];
+    avberr("Video: stream out %u's format is not the source's %s %ux%u",
+           index, cvf_codec_name(ctx->codec), mode->width, mode->height);
     return ERROR;
   }
   if (avb_net_failover_wifi()) {

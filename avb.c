@@ -1558,16 +1558,13 @@ static int avb_initialize_state(avb_state_s *state, avb_config_s *config) {
       memcpy(&state->output_streams[crf_out_index].stream_format, crf_out_bytes,
              sizeof(crf_out_bytes));
     }
-    /* The video output: the source's first format, in its class (A
-     * unless ESP_AVB_VIDEO_CLASS_A is off), with Class A's max transit
-     * time when in Class A. */
+    /* The video output: the format of the codec and mode the source
+     * starts in, in its class (A unless ESP_AVB_VIDEO_CLASS_A is off),
+     * with Class A's max transit time when in Class A. */
     if (video_output) {
       avb_talker_stream_s *video =
           &state->output_streams[AVB_VIDEO_OUTPUT_INDEX];
-      const avtp_stream_format_s *video_formats;
-      if (avb_cvf_formats(&video_formats) > 0)
-        memcpy(&video->stream_format, &video_formats[0],
-               sizeof(avtp_stream_format_s));
+      avb_cvf_current_format(&video->stream_format);
       video->stream_info_flags.class_b = AVTP_CVF_CLASS_B;
       memcpy(video->vlan_id,
              state->msrp_mappings[AVTP_CVF_CLASS_B ? 1 : 0].vlan_id, 2);
@@ -2114,6 +2111,8 @@ static void avb_process_statusreq(avb_state_s *state) {
 }
 
 /* Main AVB task */
+static void avb_persist_restore_video(avb_state_s *state);
+
 static void avb_task(void *task_param) {
 
   // Create AVB state structure
@@ -2184,6 +2183,7 @@ static void avb_task(void *task_param) {
 #if !defined(CONFIG_ESP_AVB_ROLE_BRIDGE)
   /* A bridge has no stream formats, bindings or levels to keep. */
   avb_persist_load(state);
+  avb_persist_restore_video(state);
   avb_output_streams_class_from_format(state);
 #if defined(CONFIG_ESP_AVB_TALKER_NEW_STREAM_ID_ON_GROW)
   avb_output_streams_restore_id_gen(state);
@@ -2672,6 +2672,8 @@ static void avb_audio_test_run(avb_state_s *state) {
 #define AVB_NVS_KEY "persist"
 /* Operating sample rate a stream format last set, as a u32 in Hz. */
 #define AVB_NVS_RATE_KEY "rate"
+/* The video source's mode, which an H.264 stream format does not name. */
+#define AVB_NVS_VIDEO_MODE_KEY "video_mode"
 #define AVB_NVS_INPUT_MAP_KEY "imap"
 /* Confirmed stream ID of each input binding (avb_persist_stream_id_s[]). */
 #define AVB_NVS_STREAM_IDS_KEY "sids"
@@ -3198,6 +3200,7 @@ static int64_t s_ingress_sample_us;
 static uint32_t s_ingress_sample_count;
 static bool s_journal_pending[2][AVB_PERSIST_MAX_INPUT_STREAMS];
 static bool s_rate_pending;
+static bool s_video_mode_pending;
 static bool s_input_map_pending;
 static int64_t s_journal_pending_since_us;
 
@@ -3295,6 +3298,36 @@ esp_err_t avb_persist_save_input_map(avb_state_s *state) {
   return ESP_OK;
 }
 
+static esp_err_t avb_persist_write_video_mode(void) {
+  uint8_t mode = avb_cvf_mode();
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open(AVB_NVS_NAMESPACE, NVS_READWRITE, &handle);
+  if (err == ESP_OK) {
+    err = nvs_set_u8(handle, AVB_NVS_VIDEO_MODE_KEY, mode);
+    if (err == ESP_OK)
+      err = nvs_commit(handle);
+    nvs_close(handle);
+  }
+  if (err != ESP_OK)
+    avberr("NVS: failed to save video mode %u: %d", mode, err);
+  else
+    avbinfo("NVS: saved video mode %u", mode);
+  return err;
+}
+
+esp_err_t avb_persist_save_video_mode(avb_state_s *state) {
+  (void)state;
+  int64_t now = esp_timer_get_time();
+  avb_persist_sample_ingress(now);
+  if (s_ingress_quiet)
+    return avb_persist_write_video_mode();
+  if (s_journal_pending_since_us == 0)
+    s_journal_pending_since_us = now;
+  s_video_mode_pending = true;
+  avbinfo("NVS: video mode deferred until ingress calms");
+  return ESP_OK;
+}
+
 esp_err_t avb_persist_save_rate(avb_state_s *state) {
   int64_t now = esp_timer_get_time();
   avb_persist_sample_ingress(now);
@@ -3323,6 +3356,10 @@ void avb_persist_journal_tick(avb_state_s *state) {
   if (s_rate_pending) {
     s_rate_pending = false;
     avb_persist_write_rate(state);
+  }
+  if (s_video_mode_pending) {
+    s_video_mode_pending = false;
+    avb_persist_write_video_mode();
   }
   if (s_input_map_pending) {
     s_input_map_pending = false;
@@ -3652,6 +3689,40 @@ static void avb_persist_restore_rate(avb_state_s *state) {
   }
   if (avb_audio_set_rate(state, rate) == ESP_OK)
     avbinfo("NVS: restored sample rate %lu Hz", (unsigned long)rate);
+}
+
+/* After the stream formats are restored: the video source back in the
+ * mode it was left in (an H.264 format does not name one), then in the
+ * saved format's codec, and an MJPEG format's mode. */
+static void avb_persist_restore_video(avb_state_s *state) {
+  uint16_t index = AVB_VIDEO_OUTPUT_INDEX;
+  if (!avb_cvf_registered() || index >= state->num_output_streams ||
+      !avb_output_is_video(state, index))
+    return;
+  avb_talker_stream_s *video = &state->output_streams[index];
+  uint8_t mode = 0xFF;
+  nvs_handle_t handle;
+  if (nvs_open(AVB_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+    nvs_get_u8(handle, AVB_NVS_VIDEO_MODE_KEY, &mode);
+    nvs_close(handle);
+  }
+  const esp_avb_video_mode_t *modes;
+  size_t mode_count = avb_cvf_modes(&modes);
+  if (mode < mode_count && avb_cvf_select_mode(mode) != ESP_OK)
+    avbwarn("NVS: video mode %u not restored", mode);
+  if (avb_cvf_format_supported(&video->stream_format) &&
+      avb_cvf_select_format(&video->stream_format) != ESP_OK)
+    avbwarn("NVS: video format not restored");
+  avb_cvf_current_format(&video->stream_format);
+  if (mode_count > 0) {
+    const esp_avb_video_mode_t *now = &modes[avb_cvf_mode()];
+    avbinfo("NVS: video %s, %ux%u",
+            video->stream_format.cvf.format_subtype ==
+                    AVTP_CVF_FORMAT_SUBTYPE_H264
+                ? "H.264"
+                : "MJPEG",
+            now->width, now->height);
+  }
 }
 
 /* Load persistent data from NVS */

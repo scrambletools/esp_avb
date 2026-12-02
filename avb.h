@@ -1581,11 +1581,22 @@ static inline bool avb_output_is_video(const avb_state_s *state,
  * output stream AVB_VIDEO_OUTPUT_INDEX. */
 #if CONFIG_ESP_AVB_VIDEO
 bool avb_cvf_registered(void);
-/* The formats the video output lists; the first is its default. */
+/* The formats the video output lists: MJPEG's for each mode, then
+ * H.264's. */
 size_t avb_cvf_formats(const avtp_stream_format_s **formats);
 bool avb_cvf_format_supported(const avtp_stream_format_s *format);
-/* Switch the source to a listed format's codec (SET_STREAM_FORMAT). */
+/* The source's current codec and mode as a stream format; false with no
+ * source. */
+bool avb_cvf_current_format(avtp_stream_format_s *format);
+/* Switch the source to a listed format's codec, and an MJPEG format's
+ * mode (SET_STREAM_FORMAT); with the stream stopped. */
 esp_err_t avb_cvf_select_format(const avtp_stream_format_s *format);
+/* The source's modes, the one it runs in and the one it started in; the
+ * Video size CONTROL switches modes, the codec kept. */
+size_t avb_cvf_modes(const esp_avb_video_mode_t **modes);
+uint8_t avb_cvf_mode(void);
+uint8_t avb_cvf_start_mode(void);
+esp_err_t avb_cvf_select_mode(uint8_t mode);
 int avb_cvf_start(avb_state_s *state, uint16_t index);
 void avb_cvf_stop(avb_state_s *state, uint16_t index);
 bool avb_cvf_streaming(void);
@@ -1603,8 +1614,22 @@ static inline bool avb_cvf_format_supported(const avtp_stream_format_s *format) 
   (void)format;
   return false;
 }
+static inline bool avb_cvf_current_format(avtp_stream_format_s *format) {
+  (void)format;
+  return false;
+}
 static inline esp_err_t avb_cvf_select_format(const avtp_stream_format_s *format) {
   (void)format;
+  return ESP_ERR_NOT_SUPPORTED;
+}
+static inline size_t avb_cvf_modes(const esp_avb_video_mode_t **modes) {
+  *modes = NULL;
+  return 0;
+}
+static inline uint8_t avb_cvf_mode(void) { return 0; }
+static inline uint8_t avb_cvf_start_mode(void) { return 0; }
+static inline esp_err_t avb_cvf_select_mode(uint8_t mode) {
+  (void)mode;
   return ESP_ERR_NOT_SUPPORTED;
 }
 static inline int avb_cvf_start(avb_state_s *state, uint16_t index) {
@@ -1709,6 +1734,8 @@ esp_err_t avb_persist_append_output_stream(avb_state_s *state, uint16_t index);
 /* Save the operating sample rate, after a stream format changed it, so
  * the next boot comes up at that rate. Written like a journal record. */
 esp_err_t avb_persist_save_rate(avb_state_s *state);
+/* The video source's mode, deferred like the rate while ingress is busy. */
+esp_err_t avb_persist_save_video_mode(avb_state_s *state);
 /* Save the Stream Port Input mappings, deferred like the rate. */
 esp_err_t avb_persist_save_input_map(avb_state_s *state);
 /* Audio channels a stream format carries; 0 for CRF or unknown. */
