@@ -128,6 +128,9 @@ static int s_wifi_port_idx = -1;
 static volatile bool s_failover_wifi;
 static volatile bool s_failover_changed;
 static volatile bool s_failover_wired_pending;
+/* Port 0's frames go out through the station although Ethernet carries
+ * port 0: a fail-back handover's withdrawal over Wi-Fi (AVB task). */
+static volatile bool s_failover_tx_station;
 static uint32_t s_failover_to_wifi, s_failover_to_wired;
 static int64_t s_failover_wifi_since_us, s_failover_wifi_us;
 static volatile bool s_failover_station_up;
@@ -164,7 +167,7 @@ static inline bool avb_net_port0_wifi(const avb_state_s *state) {
  * entity keeps port 0's MAC as its identity either way. */
 static inline const uint8_t *avb_net_port0_tx_mac(const avb_state_s *state) {
 #ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
-  if (s_failover_wifi)
+  if (s_failover_wifi || s_failover_tx_station)
     return s_failover_station_mac;
 #endif
   return state->port[0].internal_mac_addr;
@@ -222,6 +225,14 @@ void avb_net_failover_commit_wired(void) {
 
 bool esp_avb_failover_using_wifi(void) { return s_failover_wifi; }
 #endif
+
+void avb_net_failover_tx_station(bool on) {
+#ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
+  s_failover_tx_station = on;
+#else
+  (void)on;
+#endif
+}
 
 const uint8_t *avb_net_tx_mac(const avb_state_s *state) {
   return avb_net_port0_tx_mac(state);
@@ -3395,7 +3406,7 @@ int avb_net_send_on(avb_state_s *state, int port_index,
          ETH_ADDR_LEN);
 
 #ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
-  if (port_index == 0 && s_failover_wifi) {
+  if (port_index == 0 && (s_failover_wifi || s_failover_tx_station)) {
     esp_err_t r = avb_net_wifi_tx_control(0 /* WIFI_IF_STA */, eth_frame,
                                           sizeof(eth_frame));
     return (r == ESP_OK) ? (int)sizeof(eth_frame) : ERROR;

@@ -6453,16 +6453,38 @@ void avb_failover_restart_listeners(avb_state_s *state) {
   }
 }
 
+/* A fail-back handover may last this long before the stream moves to
+ * Ethernet without a listener ready there. One took 1.8 s on the bench,
+ * most of it the switch moving the reservation. */
+#define AVB_FAILOVER_HANDOVER_US (5 * 1000 * 1000LL)
+
 /* Before failover returns to wired: withdraw every declaration made over
  * the station and send the Lv at once, while port 0 still runs over
  * Wi-Fi, so the access point drops them now. Kept, they aged out there
  * only 15 to 37 s later, and until then the wired network routed the
- * streams' listeners to the access point's port. AVB task. */
+ * streams' listeners to the access point's port. A Class B stream that
+ * goes out through the station is withdrawn too but handed over: it keeps
+ * going until a listener is ready over Ethernet
+ * (avb_failover_finish_handover): the gap left is the switch moving
+ * the reservation, 0.4 s. Stopped here, it was silent 1.6 to 1.75 s
+ * while the switch reserved it again on the wired side; still declared
+ * over Wi-Fi, it never moved to Ethernet at all, as the switch takes no
+ * second port's declaration of a stream while one port's stands. AVB
+ * task. */
 void avb_failover_leave_wifi(avb_state_s *state) {
+  unsigned handed_over = 0;
   for (uint16_t i = 0; i < state->num_output_streams; i++) {
     avb_talker_stream_s *stream = &state->output_streams[i];
-    if (!stream->failover_parked)
-      mrp_withdraw_talker(state, 0, &stream->stream_id);
+    if (stream->failover_parked)
+      continue;
+    if (stream->streaming && stream->stream_info_flags.class_b &&
+        !avb_output_is_video(state, i)) {
+      stream->failover_handover = true;
+      stream->failover_handover_deadline_us =
+          esp_timer_get_time() + AVB_FAILOVER_HANDOVER_US;
+      handed_over++;
+    }
+    mrp_withdraw_talker(state, 0, &stream->stream_id);
   }
   for (uint16_t i = 0; i < state->num_input_streams; i++) {
     avb_listener_stream_s *stream = &state->input_streams[i];
@@ -6470,7 +6492,47 @@ void avb_failover_leave_wifi(avb_state_s *state) {
       mrp_withdraw_listener(state, 0, &stream->stream_id);
   }
   mrp_tx_flush_port(state, 0);
-  avbinfo("Failover: declarations withdrawn over Wi-Fi before Ethernet");
+  avbinfo("Failover: declarations withdrawn over Wi-Fi before Ethernet, "
+          "%u stream(s) handed over",
+          handed_over);
+}
+
+void avb_failover_finish_handover(avb_state_s *state, uint16_t index,
+                                  bool listener_ready) {
+  avb_talker_stream_s *stream = &state->output_streams[index];
+  if (!stream->failover_handover)
+    return;
+  stream->failover_handover = false;
+  if (stream->streaming)
+    avb_stop_stream_out(state, index);
+  /* The station's declaration was withdrawn at fail-back; its Leave
+   * goes again now, twice, in case Wi-Fi lost it. Kept registered at the
+   * access point, it would hold the reservation on that port until it
+   * aged out there. */
+  avb_net_failover_tx_station(true);
+  bool withdrawn = mrp_tx_talker_leave_now(state, 0, &stream->stream_id);
+  if (withdrawn)
+    mrp_tx_talker_leave_now(state, 0, &stream->stream_id);
+  avb_net_failover_tx_station(false);
+  /* Its addresses go back to the multicast ones before it starts. */
+  avb_lite_update_stream_tx_addrs(state);
+  if (listener_ready)
+    avb_start_stream_out(state, index);
+  avbinfo("Failover: stream_output %u moved to Ethernet %s; %s over Wi-Fi",
+          index,
+          listener_ready ? "with a listener ready there"
+                         : "at the deadline, to start on a listener",
+          withdrawn ? "withdrawn" : "nothing declared");
+}
+
+void avb_failover_check_handovers(avb_state_s *state) {
+  int64_t now = esp_timer_get_time();
+  for (uint16_t i = 0; i < state->num_output_streams; i++) {
+    avb_talker_stream_s *stream = &state->output_streams[i];
+    if (stream->failover_handover &&
+        now >= stream->failover_handover_deadline_us)
+      avb_failover_finish_handover(state, i, false);
+  }
 }
 
 /* On Wi-Fi a stream's class can change after the failover, by a format
@@ -6504,11 +6566,26 @@ void avb_failover_recheck_talker(avb_state_s *state, uint16_t index) {
 /* Failover moved port 0: every output stops; on Wi-Fi a Class A one is
  * withdrawn and stays down (parked) until wired, a Class B one is
  * declared again over the station and starts on the next Listener Ready.
- * Back on wired all are declared again. AVB task. */
+ * Back on wired all are declared again; a handed-over one keeps going
+ * through the station meanwhile. AVB task. */
 void avb_failover_restart_talkers(avb_state_s *state) {
   bool wifi = avb_net_failover_wifi();
   for (uint16_t i = 0; i < state->num_output_streams; i++) {
     avb_talker_stream_s *stream = &state->output_streams[i];
+    if (!wifi && stream->failover_handover) {
+      /* Declared afresh, it goes out over Ethernet with New at once; the
+       * switch moves the reservation there once the station's Leave
+       * reaches it, the station carrying the stream until then. */
+      mrp_talker_drop(0, &stream->stream_id);
+      stream->failover_handover_deadline_us =
+          esp_timer_get_time() + AVB_FAILOVER_HANDOVER_US;
+      stream->last_declared = (struct timespec){0};
+      avbinfo("Failover: stream_output %u declared over Ethernet, still sent "
+              "through the station until a listener is ready there",
+              i);
+      continue;
+    }
+    stream->failover_handover = false; /* failed over again meanwhile */
     if (stream->streaming)
       avb_stop_stream_out(state, i);
     bool video = avb_output_is_video(state, i);

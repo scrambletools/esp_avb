@@ -239,6 +239,8 @@ int64_t avb_stream_in_last_rx_us(avb_state_s *state, uint16_t index) {
 }
 
 void avb_stream_in_sample_drift(avb_state_s *state) { (void)state; }
+/* avb.c's, for a failover handover the bridge never makes. */
+void avb_lite_update_stream_tx_addrs(avb_state_s *state) { (void)state; }
 void avb_superfast_connect_start(avb_state_s *state) { (void)state; }
 void avb_stream_in_print_diag(void) {}
 void avb_stream_in_reserve(void) {}

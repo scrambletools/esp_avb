@@ -1680,8 +1680,11 @@ static void mrp_on_listener_registrar_change(
               ? stream->connected_listeners[lidx].msrp_ready
               : stream->connected_listeners[lidx].acmp_connected;
       /* AVB Lite: avb_lite_update_stream_tx_addrs starts the stream
-       * once it serves a listener, a refused one must not start it. */
-      if (should_start && !stream->streaming && !state->avb_lite) {
+       * once it serves a listener, a refused one must not start it. A
+       * fail-back handover ends on the first one ready over Ethernet. */
+      if (should_start && stream->failover_handover) {
+        avb_failover_finish_handover(state, i, true);
+      } else if (should_start && !stream->streaming && !state->avb_lite) {
         avb_start_stream_out(state, i);
       }
       break;
@@ -3000,6 +3003,28 @@ bool mrp_talker_forget(int port, const unique_id_t *stream_id) {
   for (int i = 0; i < 2; i++)
     if (entries[i] != NULL)
       memset(entries[i], 0, sizeof(*entries[i]));
+  return true;
+}
+
+void mrp_talker_drop(int port, const unique_id_t *stream_id) {
+  msrp_talker_entry_t *entries[2] = {
+      msrp_talker_find(port, stream_id, msrp_attr_type_talker_advertise),
+      msrp_talker_find(port, stream_id, msrp_attr_type_talker_failed)};
+  for (int i = 0; i < 2; i++)
+    if (entries[i] != NULL)
+      memset(entries[i], 0, sizeof(*entries[i]));
+}
+
+bool mrp_tx_talker_leave_now(avb_state_s *state, int port,
+                             const unique_id_t *stream_id) {
+  static const eth_addr_t zero_da = {0};
+  msrp_talker_entry_t *e =
+      msrp_talker_find(port, stream_id, msrp_attr_type_talker_advertise);
+  if (e == NULL || !e->locally_originated ||
+      memcmp(&e->wire.talker.info.stream_dest_addr, zero_da, ETH_ADDR_LEN) ==
+          0)
+    return false;
+  mrp_tx_talker_value_leave(state, port, e);
   return true;
 }
 

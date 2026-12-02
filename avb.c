@@ -885,7 +885,8 @@ void avb_lite_update_stream_tx_addrs(avb_state_s *state) {
     int n = 0;
     bool publish = true;
 #ifdef CONFIG_ESP_AVB_WIFI_UNICAST_STREAMS
-    if (wifi_port) {
+    /* A fail-back handover still goes out through the station. */
+    if (wifi_port || s->failover_handover) {
       /* AVB Wireless profile 3.3: a wireless talker advertises its
        * MAAP destination in SRP/ATDECC but transmits stream frames
        * individually addressed to the BSSID, the AVB Wireless bridge
@@ -1954,6 +1955,10 @@ static int avb_periodic_send(avb_state_s *state) {
     if (state->config.talker)
       avb_failover_restart_talkers(state);
   }
+#ifdef CONFIG_ESP_AVB_WIFI_FAILOVER
+  if (state->config.talker)
+    avb_failover_check_handovers(state);
+#endif
 #ifndef CONFIG_ESP_AVB_DISABLE_FAST_CONNECT
   if (state->config.listener) {
     avb_periodic_fast_connect(state);

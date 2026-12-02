@@ -748,6 +748,11 @@ typedef struct {
   /* Failover to Wi-Fi: a Class A stream is withdrawn and not declared
    * until wired returns (the bridge refuses Class A toward Wi-Fi). */
   bool failover_parked;
+  /* Failing back, a Class B stream goes on through the station while it
+   * is declared over Ethernet, until a listener is ready there or the
+   * deadline passes (make-before-break). */
+  bool failover_handover;
+  int64_t failover_handover_deadline_us;
 } avb_talker_stream_s;
 
 /* Stream Input — handled by avb_stream_rx_handler callback registered
@@ -1242,6 +1247,16 @@ void avb_failover_recheck_talker(avb_state_s *state, uint16_t index);
 bool avb_net_failover_wired_pending(void);
 void avb_net_failover_commit_wired(void);
 void avb_failover_leave_wifi(avb_state_s *state);
+/* A fail-back handover ends (AVB task): the stream moves to Ethernet,
+ * restarted when a listener is ready there, and its declaration over
+ * the station is withdrawn. The periodic check ends one past its
+ * deadline. */
+void avb_failover_finish_handover(avb_state_s *state, uint16_t index,
+                                  bool listener_ready);
+void avb_failover_check_handovers(avb_state_s *state);
+/* While true, port 0's frames go out through the station although
+ * Ethernet carries port 0 (a withdrawal sent after a fail-back). */
+void avb_net_failover_tx_station(bool on);
 /* The source MAC port 0's frames carry now: the station's on Wi-Fi. */
 const uint8_t *avb_net_tx_mac(const avb_state_s *state);
 int avb_net_capture_end(void);

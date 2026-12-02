@@ -450,6 +450,13 @@ bool mrp_talker_advertise_change_waits(avb_state_s *state, int port,
  * it starts fresh with New; false, changing nothing, while either entry
  * is still declared or registered. */
 bool mrp_talker_forget(int port, const unique_id_t *stream_id);
+/* Drop a stream ID's talker entries whatever their state, for a port
+ * whose path has changed: the peers on the new path never saw them. */
+void mrp_talker_drop(int port, const unique_id_t *stream_id);
+/* Send a Leave for the stream's declared Talker Advertise once, now,
+ * without changing its state; false when none is declared. */
+bool mrp_tx_talker_leave_now(avb_state_s *state, int port,
+                             const unique_id_t *stream_id);
 /* TSpec of the registered Talker Advertise for a stream, false when
  * none is registered. */
 bool mrp_talker_advertise_tspec(int port, const unique_id_t *stream_id,
