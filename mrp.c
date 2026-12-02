@@ -1978,7 +1978,18 @@ msrp_rx_talker_attr(avb_state_s *state, int port, msrp_attr_type_t attr_type,
    * the periodic declare see a mid-life value change and enter a
    * ~500 ms withdraw/re-declare loop, so SRP never settled. The
    * Registrar below still steps on the peer's events — only the
-   * declared value is protected. */
+   * declared value is protected, and only while we declare it: once
+   * withdrawn (the applicant an observer again, nothing held back) our
+   * value is off the wire and the peer's is the stream's again. Kept,
+   * the stale value made a bridge read its next declaration of the same
+   * stream ID, hours later, as a mid-life change: a station's failover
+   * waited 1.5 s in quarantine. */
+  if (e->locally_originated && !e->declare_held &&
+      e->redeclare_after_us == 0 &&
+      (e->sm.applicant == mrp_applicant_vo ||
+       e->sm.applicant == mrp_applicant_ao ||
+       e->sm.applicant == mrp_applicant_qo))
+    e->locally_originated = false;
   if (!e->locally_originated) {
     memcpy(&e->wire, wire, sizeof(*wire));
   } else if (attr_type == msrp_attr_type_talker_advertise) {
