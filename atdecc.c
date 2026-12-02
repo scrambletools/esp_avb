@@ -332,6 +332,8 @@ int avb_send_aecp_rsp_read_descr_entity(avb_state_s *state,
   return ret;
 }
 
+static int avb_video_size_control_index(avb_state_s *state);
+
 int avb_send_aecp_rsp_read_descr_configuration(avb_state_s *state,
                                                aecp_read_descriptor_rsp_s *msg,
                                                eth_addr_t *dest_addr) {
@@ -393,6 +395,8 @@ int avb_send_aecp_rsp_read_descr_configuration(avb_state_s *state,
     case aem_desc_type_control:
       count = AEM_NUM_CONTROLS;
       if (avb_playout_delay_control_published(state))
+        count++;
+      if (avb_video_size_control_index(state) >= 0)
         count++;
       break;
     case aem_desc_type_stream_input:
@@ -1051,6 +1055,151 @@ int avb_send_aecp_rsp_read_descr_audio_map(avb_state_s *state,
 static uint8_t s_playout_control_type[8];
 static uint16_t playout_delay_value_type(bool known);
 
+/* The Video size CONTROL (scrambletools/registry 8C:1F:64:36:C1:00:00:02):
+ * on a talker whose video source has more than one mode, after the fixed
+ * controls and the playout delay. A CONTROL_SELECTOR_UINT16 whose options
+ * are the modes' heights; it picks the source's mode for both codecs. An
+ * MJPEG stream format names a mode too, so each change moves the other,
+ * and controllers hear of both. */
+#define AEM_CONTROL_SELECTOR_UINT16 0x000d
+static const uint8_t s_video_size_control_type[8] = {0x8c, 0x1f, 0x64, 0x36,
+                                                     0xc1, 0x00, 0x00, 0x02};
+
+/* The Video size CONTROL's index, -1 when it is not published. */
+static int avb_video_size_control_index(avb_state_s *state) {
+  const esp_avb_video_mode_t *modes;
+  if (!state->config.talker || avb_cvf_modes(&modes) < 2 ||
+      AVB_VIDEO_OUTPUT_INDEX >= state->num_output_streams ||
+      !avb_output_is_video(state, AVB_VIDEO_OUTPUT_INDEX))
+    return -1;
+  return AEM_NUM_CONTROLS +
+         (avb_playout_delay_control_published(state) ? 1 : 0);
+}
+
+static uint16_t avb_video_size_now(void) {
+  const esp_avb_video_mode_t *modes;
+  return avb_cvf_modes(&modes) > 0 ? modes[avb_cvf_mode()].height : 0;
+}
+
+static void avb_video_size_control_desc(aem_control_desc_s *descriptor) {
+  const esp_avb_video_mode_t *modes;
+  size_t count = avb_cvf_modes(&modes);
+  static const char name[] = "Video size";
+  memcpy(descriptor->object_name, name, sizeof(name) - 1);
+  uint16_t no_string = 0xFFFF;
+  int_to_octets(&no_string, descriptor->localized_description, 2);
+  uint16_t value_type = AEM_CONTROL_SELECTOR_UINT16;
+  int_to_octets(&value_type, descriptor->control_value_type, 2);
+  memcpy(descriptor->control_type, s_video_size_control_type, 8);
+  /* What it sets: the video STREAM_OUTPUT. */
+  uint16_t signal_type = aem_desc_type_stream_output;
+  uint16_t signal_index = AVB_VIDEO_OUTPUT_INDEX;
+  int_to_octets(&signal_type, descriptor->signal_type, 2);
+  int_to_octets(&signal_index, descriptor->signal_index, 2);
+  uint16_t options = (uint16_t)count;
+  int_to_octets(&options, descriptor->number_of_values, 2);
+  /* value_details for a selector (§7.3.6.2): current, default, each
+   * option, then the unit; no string reference. */
+  uint8_t *v = descriptor->value_details;
+  uint16_t current = modes[avb_cvf_mode()].height;
+  uint16_t preset = modes[avb_cvf_start_mode()].height;
+  int_to_octets(&current, v, 2);
+  int_to_octets(&preset, v + 2, 2);
+  for (size_t i = 0; i < count; i++) {
+    uint16_t height = modes[i].height;
+    int_to_octets(&height, v + 4 + 2 * i, 2);
+  }
+  v[4 + 2 * count] = 0x00; /* multiplier 0 */
+  v[5 + 2 * count] = 0x00; /* code: UNITLESS */
+}
+
+/* A stream format the entity changed itself (the Video size CONTROL
+ * moved an MJPEG output's size), reported as an unsolicited
+ * SET_STREAM_FORMAT response. */
+static void avb_send_aecp_unsol_stream_format(avb_state_s *state,
+                                              uint16_t index) {
+  aecp_stream_format_s rsp;
+  memset(&rsp, 0, sizeof(rsp));
+  rsp.common.header.subtype = avtp_subtype_aecp;
+  rsp.common.header.msg_type = aecp_msg_type_aem_response;
+  rsp.common.header.status_valtime = aecp_status_success;
+  uint16_t cdl = sizeof(rsp) - AVTP_CDL_PREAMBLE_LEN;
+  rsp.common.header.control_data_len_h = (cdl >> 8) & 0x07;
+  rsp.common.header.control_data_len = cdl & 0xFF;
+  memcpy(rsp.common.target_entity_id, state->own_entity.summary.entity_id,
+         UNIQUE_ID_LEN);
+  rsp.aem.command_type = aecp_cmd_code_set_stream_format;
+  uint16_t descriptor_type = aem_desc_type_stream_output;
+  int_to_octets(&descriptor_type, rsp.descriptor_type, 2);
+  int_to_octets(&index, rsp.descriptor_index, 2);
+  memcpy(&rsp.stream_format, &state->output_streams[index].stream_format,
+         sizeof(rsp.stream_format));
+  avb_unsol_notify(state, &rsp, sizeof(rsp), avb_unsol_kind_aem, NULL, NULL);
+}
+
+/* A two-octet control the entity changed itself, as an unsolicited
+ * SET_CONTROL response. */
+static void avb_send_aecp_unsol_control_u16(avb_state_s *state,
+                                            uint16_t index, uint16_t value) {
+  struct __attribute__((packed)) {
+    aecp_aem_short_s aem;
+    uint8_t value[2];
+  } rsp;
+  memset(&rsp, 0, sizeof(rsp));
+  rsp.aem.common.header.subtype = avtp_subtype_aecp;
+  rsp.aem.common.header.msg_type = aecp_msg_type_aem_response;
+  rsp.aem.common.header.status_valtime = aecp_status_success;
+  uint16_t cdl = sizeof(rsp) - AVTP_CDL_PREAMBLE_LEN;
+  rsp.aem.common.header.control_data_len_h = (cdl >> 8) & 0x07;
+  rsp.aem.common.header.control_data_len = cdl & 0xFF;
+  memcpy(rsp.aem.common.target_entity_id, state->own_entity.summary.entity_id,
+         UNIQUE_ID_LEN);
+  rsp.aem.aem.command_type = aecp_cmd_code_set_control;
+  uint16_t descriptor_type = aem_desc_type_control;
+  int_to_octets(&descriptor_type, rsp.aem.descriptor_type, 2);
+  int_to_octets(&index, rsp.aem.descriptor_index, 2);
+  int_to_octets(&value, rsp.value, 2);
+  avb_unsol_notify(state, &rsp, sizeof(rsp), avb_unsol_kind_aem, NULL, NULL);
+}
+
+/* SET_CONTROL on the Video size CONTROL: the mode with that height, with
+ * the video stream stopped. An MJPEG output's format follows, saved and
+ * reported. */
+static uint8_t avb_set_video_size(avb_state_s *state, uint16_t height,
+                                  bool *changed) {
+  const esp_avb_video_mode_t *modes;
+  size_t count = avb_cvf_modes(&modes);
+  size_t mode = 0;
+  while (mode < count && modes[mode].height != height)
+    mode++;
+  *changed = false;
+  if (mode == count)
+    return aecp_status_bad_arguments;
+  if (mode == avb_cvf_mode())
+    return aecp_status_success;
+  avb_talker_stream_s *video = &state->output_streams[AVB_VIDEO_OUTPUT_INDEX];
+  if (video->streaming) {
+    avbwarn("SET_CONTROL: Video size refused, the video stream is running");
+    return aecp_status_stream_is_running;
+  }
+  if (avb_cvf_select_mode((uint8_t)mode) != ESP_OK)
+    return aecp_status_entity_misbehaving;
+  *changed = true;
+  avtp_stream_format_s now;
+  avb_cvf_current_format(&now);
+  bool format_changed =
+      memcmp(&now, &video->stream_format, sizeof(now)) != 0;
+  memcpy(&video->stream_format, &now, sizeof(now));
+  avb_persist_save_video_mode(state);
+  if (format_changed) {
+    avb_persist_append_output_stream(state, AVB_VIDEO_OUTPUT_INDEX);
+    avb_send_aecp_unsol_stream_format(state, AVB_VIDEO_OUTPUT_INDEX);
+  }
+  avbinfo("SET_CONTROL: Video size = %u lines, %ux%u", height,
+          modes[mode].width, modes[mode].height);
+  return aecp_status_success;
+}
+
 /* Send AECP response get descriptor for control message
  * Supports: 0=IDENTIFY, 1=Speaker Volume (listener), 2=Mic Gain (talker),
  * 3=Test Tone (talker), 4=Playout Delay (listener, when published)
@@ -1072,7 +1221,11 @@ int avb_send_aecp_rsp_read_descr_control(avb_state_s *state,
   int_to_octets(&num_values, &descriptor.number_of_values, 2);
   int_to_octets(&signal_type, &descriptor.signal_type, 2);
 
-  switch (index) {
+  int video_size = avb_video_size_control_index(state);
+  if (video_size >= 0 && index == (uint16_t)video_size)
+    avb_video_size_control_desc(&descriptor);
+  else
+    switch (index) {
   case 0: { /* IDENTIFY */
     int localized_description = 9;
     uint16_t control_value_type = 1; // CONTROL_LINEAR_UINT8
@@ -1238,8 +1391,14 @@ int avb_process_aecp_cmd_set_control(avb_state_s *state, aecp_message_u *msg,
   uint8_t *values = (uint8_t *)cmd + sizeof(aecp_aem_short_s);
   uint8_t status = aecp_status_success;
   bool changed = false;
+  int video_size = avb_video_size_control_index(state);
+  bool is_video_size = video_size >= 0 && desc_index == (uint16_t)video_size;
 
-  switch (desc_index) {
+  if (is_video_size)
+    status = avb_set_video_size(
+        state, (uint16_t)((values[0] << 8) | values[1]), &changed);
+  else
+    switch (desc_index) {
   case 0: { /* IDENTIFY */
     uint8_t val = values[0];
     changed = val != state->ctrl_identify;
@@ -1310,8 +1469,12 @@ int avb_process_aecp_cmd_set_control(avb_state_s *state, aecp_message_u *msg,
   msg->header.msg_type = aecp_msg_type_aem_response;
   msg->header.status_valtime = status;
 
-  /* Write current value back into response */
-  if (status == aecp_status_success) {
+  /* Write current value back into response: the size even when refused,
+   * so the controller shows what is set. */
+  if (is_video_size) {
+    uint16_t cur = avb_video_size_now();
+    int_to_octets(&cur, values, 2);
+  } else if (status == aecp_status_success) {
     switch (desc_index) {
     case 0:
       values[0] = state->ctrl_identify;
@@ -1338,7 +1501,10 @@ int avb_process_aecp_cmd_set_control(avb_state_s *state, aecp_message_u *msg,
    * command length — some controllers send extra data (full value_details)
    * in the command that must not be echoed back. */
   uint16_t values_len =
-      (desc_index == 0 || desc_index == AEM_CONTROL_TEST_TONE) ? 1 : 2;
+      !is_video_size &&
+              (desc_index == 0 || desc_index == AEM_CONTROL_TEST_TONE)
+          ? 1
+          : 2;
   uint16_t control_data_len = sizeof(aecp_common_s) +
                               sizeof(aecp_common_aem_s) + 4 + values_len -
                               AVTP_CDL_PREAMBLE_LEN;
@@ -1483,8 +1649,14 @@ int avb_process_aecp_cmd_get_control(avb_state_s *state, aecp_message_u *msg,
   uint16_t desc_index = octets_to_uint(cmd->descriptor_index, 2);
   uint8_t *values = (uint8_t *)cmd + sizeof(aecp_aem_short_s);
   uint8_t status = aecp_status_success;
+  int video_size = avb_video_size_control_index(state);
+  bool is_video_size = video_size >= 0 && desc_index == (uint16_t)video_size;
 
-  switch (desc_index) {
+  if (is_video_size) {
+    uint16_t cur = avb_video_size_now();
+    int_to_octets(&cur, values, 2);
+  } else
+    switch (desc_index) {
   case 0: /* IDENTIFY */
     values[0] = state->ctrl_identify;
     break;
@@ -1535,8 +1707,11 @@ int avb_process_aecp_cmd_get_control(avb_state_s *state, aecp_message_u *msg,
 
   /* Set control_data_len to include the values field */
   uint16_t values_len =
-      (desc_index == 0 || desc_index == AEM_CONTROL_TEST_TONE) ? 1 : 2;
-  if (desc_index == AEM_CONTROL_PLAYOUT_DELAY)
+      !is_video_size &&
+              (desc_index == 0 || desc_index == AEM_CONTROL_TEST_TONE)
+          ? 1
+          : 2;
+  if (!is_video_size && desc_index == AEM_CONTROL_PLAYOUT_DELAY)
     values_len = 4;
   uint16_t control_data_len = sizeof(aecp_common_s) +
                               sizeof(aecp_common_aem_s) + 4 + values_len -
@@ -3706,6 +3881,7 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
                                            eth_addr_t *src_addr) {
   uint8_t status = aecp_status_success;
   bool changed = false;
+  uint8_t video_mode_before = avb_cvf_mode();
   uint16_t descriptor_type =
       octets_to_uint(msg->stream_format.descriptor_type, 2);
   uint16_t index = octets_to_uint(msg->stream_format.descriptor_index, 2);
@@ -3849,6 +4025,14 @@ int avb_process_aecp_cmd_set_stream_format(avb_state_s *state,
     avb_unsol_notify(state, msg, sizeof(aecp_stream_format_s),
                      avb_unsol_kind_aem, msg->common.controller_entity_id,
                      src_addr);
+  /* An MJPEG format picked another mode: the Video size CONTROL moved. */
+  int video_size = avb_video_size_control_index(state);
+  if (status == aecp_status_success && video_size >= 0 &&
+      avb_cvf_mode() != video_mode_before) {
+    avb_persist_save_video_mode(state);
+    avb_send_aecp_unsol_control_u16(state, (uint16_t)video_size,
+                                    avb_video_size_now());
+  }
 
   if (status != aecp_status_success) {
     return ERROR;
