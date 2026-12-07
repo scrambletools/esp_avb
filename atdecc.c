@@ -5429,6 +5429,26 @@ static int avb_send_listener_talker_command(avb_state_s *state,
   return ret;
 }
 
+/* Clear a listener's binding, keeping the descriptor's format and VLAN.
+ * One that is running or probing also stops its stream and withdraws its
+ * SRP Listener declaration. */
+static acmp_status_t avb_clear_listener_binding(avb_state_s *state,
+                                                acmp_message_s *msg,
+                                                bool has_binding) {
+  if (has_binding)
+    return avb_disconnect_listener(state, msg);
+
+  avb_listener_stream_s *stream =
+      &state->input_streams[octets_to_uint(msg->listener_uid, 2)];
+  avtp_stream_format_s saved_format = stream->stream_format;
+  uint8_t saved_vlan[2];
+  memcpy(saved_vlan, stream->vlan_id, 2);
+  memset(stream, 0, sizeof(*stream));
+  stream->stream_format = saved_format;
+  memcpy(stream->vlan_id, saved_vlan, 2);
+  return acmp_status_success;
+}
+
 int avb_process_acmp_connect_rx_command(avb_state_s *state, acmp_message_s *msg,
                                         bool disconnect, bool mvu_bind) {
   uint16_t index = octets_to_uint(msg->listener_uid, 2);
@@ -5456,18 +5476,11 @@ int avb_process_acmp_connect_rx_command(avb_state_s *state, acmp_message_s *msg,
 
   avb_listener_stream_s *stream = &state->input_streams[index];
   bool has_binding = stream->connected || stream->pending_connection;
+  static const uint8_t unbound[UNIQUE_ID_LEN] = {0};
+  bool bound = memcmp(stream->talker_id, unbound, UNIQUE_ID_LEN) != 0;
   bool same_talker =
       memcmp(stream->talker_id, msg->talker_entity_id, UNIQUE_ID_LEN) == 0 &&
       memcmp(stream->talker_uid, msg->talker_uid, 2) == 0;
-
-  if (!disconnect && has_binding && !same_talker) {
-    avberr("ConnRX cmd: Listener is already connected to another talker");
-    if (!mvu_bind) {
-      avb_send_acmp_response(state, rx_response_type, msg,
-                             acmp_status_listener_exclusive);
-    }
-    return ERROR;
-  }
 
   if (disconnect && has_binding && !same_talker) {
     avberr("DisconnRX cmd: Listener is connected to a different talker");
@@ -5479,24 +5492,13 @@ int avb_process_acmp_connect_rx_command(avb_state_s *state, acmp_message_s *msg,
   }
 
   if (disconnect) {
-    if (has_binding) {
-      acmp_status_t status = avb_disconnect_listener(state, msg);
-      if (status != acmp_status_success) {
-        avberr("Failed to disconnect listener");
-        if (!mvu_bind) {
-          avb_send_acmp_response(state, rx_response_type, msg, status);
-        }
-        return ERROR;
+    acmp_status_t status = avb_clear_listener_binding(state, msg, has_binding);
+    if (status != acmp_status_success) {
+      avberr("Failed to disconnect listener");
+      if (!mvu_bind) {
+        avb_send_acmp_response(state, rx_response_type, msg, status);
       }
-    } else {
-      /* Idempotent unbind/disconnect of a saved or absent binding: clear the
-       * listener binding while preserving descriptor configuration fields. */
-      avtp_stream_format_s saved_format = stream->stream_format;
-      uint8_t saved_vlan[2];
-      memcpy(saved_vlan, stream->vlan_id, 2);
-      memset(stream, 0, sizeof(*stream));
-      stream->stream_format = saved_format;
-      memcpy(stream->vlan_id, saved_vlan, 2);
+      return ERROR;
     }
 
     if (mvu_bind) {
@@ -5507,6 +5509,32 @@ int avb_process_acmp_connect_rx_command(avb_state_s *state, acmp_message_s *msg,
         tx_ret >= 0 ? acmp_status_success : acmp_status_listener_misbehaving;
     avb_send_acmp_response(state, rx_response_type, msg, rsp_status);
     return avb_persist_append_input_stream(state, index);
+  }
+
+  /* A bind naming another talker replaces the binding, as Milan v1.3
+   * requires in every bound state (RCV_BIND_RX_CMD, e.g. §5.5.3.6.43): stop
+   * the stream and SRP, then bind and probe the new talker below. Refusing it
+   * with LISTENER_EXCLUSIVE kept a listener on its old talker when a
+   * controller moved it to a new one. The old talker also gets the same
+   * DISCONNECT_TX an unbind sends, for talkers that count ACMP listeners. */
+  if (bound && !same_talker) {
+    acmp_message_s old_binding = {0};
+    old_binding.header.subtype = avtp_subtype_acmp;
+    memcpy(old_binding.talker_entity_id, stream->talker_id, UNIQUE_ID_LEN);
+    memcpy(old_binding.talker_uid, stream->talker_uid, 2);
+    memcpy(old_binding.listener_entity_id, msg->listener_entity_id,
+           UNIQUE_ID_LEN);
+    memcpy(old_binding.listener_uid, msg->listener_uid, 2);
+    memcpy(old_binding.controller_entity_id, msg->controller_entity_id,
+           UNIQUE_ID_LEN);
+    /* BIND_STREAM sets STREAMING_WAIT before it calls in here. */
+    uint8_t streaming_wait = stream->stream_flags.streaming_wait;
+    avb_clear_listener_binding(state, &old_binding, has_binding);
+    stream->stream_flags.streaming_wait = streaming_wait;
+    avb_send_listener_talker_command(state, &old_binding, true, mvu_bind);
+    avbinfo("ConnRX cmd: stream_input %u leaves its old talker for the new "
+            "binding",
+            index);
   }
 
   /* CONNECT_RX / BIND_STREAM: update and persist the listener binding before
