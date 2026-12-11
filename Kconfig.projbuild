@@ -1193,6 +1193,15 @@ menu "AVB Configuration"
         default y if ESP_PTP_PORT0_TYPE_BRIDGED || ESP_PTP_PORT1_TYPE_BRIDGED
         depends on ESP_AVB
 
+    config ESP_AVB_MSRP_TALKER_TABLE_SIZE
+        int "MSRP talker attributes kept per port"
+        range 32 512
+        default 96
+        depends on ESP_AVB
+        help
+            Talker Advertise and Talker Failed registrations kept per port,
+            one entry each. Size it for every talker stream on the network.
+
     # The media-clock byte counters run in the I2S interrupt. Masked
     # through a flash write, it missed the DMA buffers completed
     # meanwhile: a settings save cost ~32 ms of count, a journal record

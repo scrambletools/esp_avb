@@ -574,25 +574,12 @@ void mrp_port_arm_join_timer(avb_state_s *state, int port) {
  * through mrp_rx_msrp and dispatches into on_*_registrar_change
  * callbacks in §6a. */
 
-/* Per-port attribute tables. Linear-scan find/insert; tables are
- * small (≤10 entries) so the O(N) cost is fine. */
+/* Per-port attribute tables, linear-scan find/insert. */
+#define MSRP_TALKER_TABLE_SIZE CONFIG_ESP_AVB_MSRP_TALKER_TABLE_SIZE
 #ifdef CONFIG_ESP_AVB_ROLE_BRIDGE
-/* A bridge holds every stream on the network on each port, Advertise
- * and Failed in separate entries, plus its stations' streams. Sized
- * for its own streams, the wireless port filled with the wired side's
- * failed declarations and later stations' talkers were dropped. At 20,
- * 18 wired streams filled the wired port and a station talker's
- * declaration toward it was dropped, so no wired listener heard it. */
-#define MSRP_TALKER_TABLE_SIZE 48
 #define MSRP_LISTENER_TABLE_SIZE                                               \
   (AVB_MAX_NUM_LISTENERS + AVB_MAX_NUM_INPUT_STREAMS)
 #else
-/* An end station registers every talker its port hears, Advertise and
- * Failed apart, and a switch may reflect its own declarations back
- * (15 talker attributes on one bench port). Sized for its own streams,
- * the table filled and a stream it was told to listen to went
- * unregistered, so it declared Asking Failed. */
-#define MSRP_TALKER_TABLE_SIZE 32
 #define MSRP_LISTENER_TABLE_SIZE 32
 #endif
 #define MSRP_DOMAIN_TABLE_SIZE 2 /* Class A and Class B */
@@ -746,8 +733,58 @@ static void msrp_table_full_warn(const char *table, int port) {
   avbwarn("MSRP: %s table full on port %d, declaration dropped", table, port);
 }
 
+/* Registrar transition direction for application/MAP dispatch.
+ *
+ * §10.7.8 distinguishes IN (registered), LV (peer leave pending,
+ * LeaveTimer running) and MT (empty). For MAP propagation the only
+ * question is whether the peer's registration is alive *right now*,
+ * so IN is "registered" and {LV, MT} are both "not registered." A
+ * peer Lv (rLv) that takes the Registrar IN→LV must propagate as a
+ * withdraw immediately — waiting for the LeaveTimer to drain to MT
+ * would stall downstream tear-down by up to 1 s. */
+typedef enum {
+  mrp_reg_transition_none = 0,
+  mrp_reg_transition_register,   /* not-IN → IN */
+  mrp_reg_transition_deregister, /* IN → not-IN */
+} mrp_reg_transition_e;
+
+static void mrp_on_talker_registrar_change(avb_state_s *state, int port,
+                                           msrp_attr_type_t attr_type,
+                                           const msrp_talker_message_u *wire,
+                                           mrp_reg_transition_e tr,
+                                           eth_addr_t *src_addr);
+
+/* True when one of this entity's inputs listens to the stream. */
+static bool msrp_stream_bound(const avb_state_s *state,
+                              const unique_id_t *stream_id) {
+  static const uint8_t none[UNIQUE_ID_LEN] = {0};
+  if (state == NULL || memcmp(stream_id, none, UNIQUE_ID_LEN) == 0)
+    return false;
+  for (size_t i = 0;
+       i < state->num_input_streams && i < AVB_MAX_NUM_INPUT_STREAMS; i++) {
+    if (memcmp(state->input_streams[i].stream_id, stream_id, UNIQUE_ID_LEN) ==
+        0)
+      return true;
+  }
+  return false;
+}
+
+static msrp_talker_entry_t *msrp_talker_claim(msrp_talker_entry_t *slot,
+                                              const unique_id_t *stream_id,
+                                              msrp_attr_type_t attr_type) {
+  memset(slot, 0, sizeof(*slot));
+  slot->valid = true;
+  slot->attr_type = attr_type;
+  memcpy(&slot->wire.talker.info.stream_id, stream_id, sizeof(unique_id_t));
+  slot->sm.applicant = mrp_applicant_vo;
+  slot->sm.registrar = mrp_registrar_mt;
+  slot->sm.pending_tx = mrp_tx_none;
+  return slot;
+}
+
 static msrp_talker_entry_t *
-msrp_talker_find_or_insert(int port, const unique_id_t *stream_id,
+msrp_talker_find_or_insert(avb_state_s *state, int port,
+                           const unique_id_t *stream_id,
                            msrp_attr_type_t attr_type) {
   msrp_talker_entry_t *e = msrp_talker_find(port, stream_id, attr_type);
   if (e != NULL)
@@ -756,31 +793,46 @@ msrp_talker_find_or_insert(int port, const unique_id_t *stream_id,
     return NULL;
   for (int i = 0; i < MSRP_TALKER_TABLE_SIZE; i++) {
     msrp_talker_entry_t *slot = &s_msrp_talkers[port][i];
-    if (!slot->valid) {
-      memset(slot, 0, sizeof(*slot));
-      slot->valid = true;
-      slot->attr_type = attr_type;
-      memcpy(&slot->wire.talker.info.stream_id, stream_id, sizeof(unique_id_t));
-      slot->sm.applicant = mrp_applicant_vo;
-      slot->sm.registrar = mrp_registrar_mt;
-      slot->sm.pending_tx = mrp_tx_none;
-      return slot;
-    }
+    if (!slot->valid)
+      return msrp_talker_claim(slot, stream_id, attr_type);
   }
   for (int i = 0; i < MSRP_TALKER_TABLE_SIZE; i++) {
     msrp_talker_entry_t *slot = &s_msrp_talkers[port][i];
     /* A declaration held off after a value change looks idle (its
      * Applicant waits in VO) but still owns the stream; giving its slot
      * away lost the hold-off and, with the table full, the declaration. */
-    if (mrp_sm_idle(&slot->sm) && slot->redeclare_after_us == 0) {
-      memset(slot, 0, sizeof(*slot));
-      slot->valid = true;
-      slot->attr_type = attr_type;
-      memcpy(&slot->wire.talker.info.stream_id, stream_id, sizeof(unique_id_t));
-      slot->sm.applicant = mrp_applicant_vo;
-      slot->sm.registrar = mrp_registrar_mt;
-      slot->sm.pending_tx = mrp_tx_none;
-      return slot;
+    if (mrp_sm_idle(&slot->sm) && slot->redeclare_after_us == 0 &&
+        !msrp_stream_bound(state,
+                           (const unique_id_t *)&slot->wire.talker.info
+                               .stream_id))
+      return msrp_talker_claim(slot, stream_id, attr_type);
+  }
+  /* Full: a bound stream takes an unbound peer entry, unregistered first. */
+  if (msrp_stream_bound(state, stream_id)) {
+    msrp_talker_entry_t *victim = NULL;
+    for (int i = 0; i < MSRP_TALKER_TABLE_SIZE; i++) {
+      msrp_talker_entry_t *slot = &s_msrp_talkers[port][i];
+      if (slot->locally_originated || slot->declare_held ||
+          slot->redeclare_after_us != 0 ||
+          slot->sm.applicant != mrp_applicant_vo ||
+          msrp_stream_bound(state, (const unique_id_t *)&slot->wire.talker
+                                       .info.stream_id))
+        continue;
+      if (victim == NULL || (victim->sm.registrar == mrp_registrar_in &&
+                             slot->sm.registrar != mrp_registrar_in))
+        victim = slot;
+    }
+    if (victim != NULL) {
+      const uint8_t *sid = (const uint8_t *)stream_id;
+      avbwarn("MSRP: talker table full on port %d, an unbound stream's entry "
+              "goes to input stream %02x%02x%02x%02x%02x%02x%02x%02x",
+              port, sid[0], sid[1], sid[2], sid[3], sid[4], sid[5], sid[6],
+              sid[7]);
+      if (victim->sm.registrar != mrp_registrar_mt)
+        mrp_on_talker_registrar_change(state, port, victim->attr_type,
+                                       &victim->wire,
+                                       mrp_reg_transition_deregister, NULL);
+      return msrp_talker_claim(victim, stream_id, attr_type);
     }
   }
   msrp_table_full_warn("talker", port);
@@ -921,21 +973,6 @@ static msrp_domain_entry_t *msrp_domain_find_or_insert(int port,
  * matching per-attribute SMs and fires the on_*_registrar_change
  * application callbacks below for both endpoint bookkeeping and
  * bridge MAP propagation. */
-
-/* Registrar transition direction for application/MAP dispatch.
- *
- * §10.7.8 distinguishes IN (registered), LV (peer leave pending,
- * LeaveTimer running) and MT (empty). For MAP propagation the only
- * question is whether the peer's registration is alive *right now*,
- * so IN is "registered" and {LV, MT} are both "not registered." A
- * peer Lv (rLv) that takes the Registrar IN→LV must propagate as a
- * withdraw immediately — waiting for the LeaveTimer to drain to MT
- * would stall downstream tear-down by up to 1 s. */
-typedef enum {
-  mrp_reg_transition_none = 0,
-  mrp_reg_transition_register,   /* not-IN → IN */
-  mrp_reg_transition_deregister, /* IN → not-IN */
-} mrp_reg_transition_e;
 
 static inline mrp_reg_transition_e
 mrp_reg_transition(mrp_registrar_state_e before, mrp_registrar_state_e after) {
@@ -1970,7 +2007,8 @@ msrp_rx_talker_attr(avb_state_s *state, int port, msrp_attr_type_t attr_type,
   }
 #endif
   msrp_talker_entry_t *e = msrp_talker_find_or_insert(
-      port, (const unique_id_t *)&wire->talker.info.stream_id, attr_type);
+      state, port, (const unique_id_t *)&wire->talker.info.stream_id,
+      attr_type);
   if (e == NULL)
     return mrp_reg_transition_none; /* table full */
   /* Never let a peer's declaration overwrite the value of an attribute
@@ -3055,7 +3093,7 @@ void mrp_declare_talker_advertise(avb_state_s *state, int port,
   }
 #endif
   msrp_talker_entry_t *e = msrp_talker_find_or_insert(
-      port, stream_id, msrp_attr_type_talker_advertise);
+      state, port, stream_id, msrp_attr_type_talker_advertise);
   if (e == NULL)
     return;
   e->locally_originated = true;
@@ -3159,7 +3197,8 @@ void mrp_declare_talker_failed(avb_state_s *state, int port,
                                uint8_t failure_code, bool class_b,
                                const uint8_t *src_bridge_id) {
   msrp_talker_entry_t *e =
-      msrp_talker_find_or_insert(port, stream_id, msrp_attr_type_talker_failed);
+      msrp_talker_find_or_insert(state, port, stream_id,
+                                 msrp_attr_type_talker_failed);
   if (e == NULL)
     return;
   e->locally_originated = true;
