@@ -2058,6 +2058,20 @@ static esp_err_t avb_unified_rx_cb(esp_eth_handle_t eth_handle, uint8_t *buf,
   return r;
 }
 
+/* Out of line: the packet is too big for the RX tasks' stacks on every frame. */
+static void __attribute__((noinline))
+ctrl_rx_enqueue(int protocol_idx, int ingress, const uint8_t *frame,
+                uint32_t header_len, uint32_t payload_len) {
+  ctrl_rx_pkt_t pkt;
+  pkt.protocol_idx = protocol_idx;
+  pkt.ingress_port = (uint8_t)ingress;
+  memcpy(pkt.src_addr, frame + ETH_ADDR_LEN, ETH_ADDR_LEN);
+  pkt.length = payload_len;
+  memcpy(pkt.data, frame + header_len, payload_len);
+  /* Non-blocking send, drop if the queue is full rather than stall RX */
+  xQueueSend(s_ctrl_rx_queue, &pkt, 0);
+}
+
 static esp_err_t avb_unified_rx_cb_inner(esp_eth_handle_t eth_handle,
                                          uint8_t *buf, uint32_t len,
                                          void *priv, void *info) {
@@ -2339,22 +2353,16 @@ static esp_err_t avb_unified_rx_cb_inner(esp_eth_handle_t eth_handle,
     if (len > 19 && buf[16] == 0x22 && buf[17] == 0xf0 &&
         buf[18] == avtp_subtype_aecp) {
       if (s_ctrl_rx_queue) {
-        ctrl_rx_pkt_t pkt;
         int ingress = avb_net_ingress_port(eth_handle);
         if (ingress < 0) {
           free(buf);
           return ESP_OK;
         }
-        pkt.protocol_idx = AVTP;
-        pkt.ingress_port = (uint8_t)ingress;
-        memcpy(pkt.src_addr, buf + ETH_ADDR_LEN, ETH_ADDR_LEN);
         /* Strip ETH header (14) + VLAN tag (4) = 18 bytes */
         uint32_t payload_len = len - 18;
         if (payload_len > AVB_MAX_MSG_LEN)
           payload_len = AVB_MAX_MSG_LEN;
-        pkt.length = payload_len;
-        memcpy(pkt.data, buf + 18, payload_len);
-        xQueueSend(s_ctrl_rx_queue, &pkt, 0);
+        ctrl_rx_enqueue(AVTP, ingress, buf, 18, payload_len);
       }
       free(buf);
       return ESP_OK;
@@ -2381,20 +2389,20 @@ static esp_err_t avb_unified_rx_cb_inner(esp_eth_handle_t eth_handle,
   case 0x88f5: /* MVRP */
   {
     if (s_ctrl_rx_queue) {
-      ctrl_rx_pkt_t pkt;
       /* Map ethertype to protocol index */
+      int protocol_idx;
       switch (ethertype) {
       case 0x22f0:
-        pkt.protocol_idx = AVTP;
+        protocol_idx = AVTP;
         break;
       case 0x22ea:
-        pkt.protocol_idx = MSRP;
+        protocol_idx = MSRP;
         break;
       case 0x88f5:
-        pkt.protocol_idx = MVRP;
+        protocol_idx = MVRP;
         break;
       default:
-        pkt.protocol_idx = AVTP;
+        protocol_idx = AVTP;
         break;
       }
       /* Ingress port is derived from the medium that delivered the
@@ -2408,21 +2416,14 @@ static esp_err_t avb_unified_rx_cb_inner(esp_eth_handle_t eth_handle,
         free(buf);
         return ESP_OK;
       }
-      pkt.ingress_port = (uint8_t)ingress;
-      /* Copy source MAC from offset 6 */
-      memcpy(pkt.src_addr, buf + ETH_ADDR_LEN, ETH_ADDR_LEN);
       /* Copy payload (strip ETH header) */
       uint32_t payload_len = len - ETH_HEADER_LEN;
-      uint32_t payload_cap =
-          (pkt.protocol_idx == MSRP || pkt.protocol_idx == MVRP)
-              ? AVB_MAX_RX_MSG_LEN
-              : AVB_MAX_MSG_LEN;
+      uint32_t payload_cap = (protocol_idx == MSRP || protocol_idx == MVRP)
+                                 ? AVB_MAX_RX_MSG_LEN
+                                 : AVB_MAX_MSG_LEN;
       if (payload_len > payload_cap)
         payload_len = payload_cap;
-      pkt.length = payload_len;
-      memcpy(pkt.data, buf + ETH_HEADER_LEN, payload_len);
-      /* Non-blocking send — drop if queue full rather than stalling EMAC */
-      xQueueSend(s_ctrl_rx_queue, &pkt, 0);
+      ctrl_rx_enqueue(protocol_idx, ingress, buf, ETH_HEADER_LEN, payload_len);
     }
     /* Control frames are fully handled via ctrl_rx_queue — skip L2TAP
      * filter (nobody reads from L2TAP fds, main loop uses the queue).
