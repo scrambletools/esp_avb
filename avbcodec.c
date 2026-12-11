@@ -194,6 +194,31 @@ static const avb_codec_caps_s s_es8389_caps = {
     .output_delay_frames_fast = 8,
 };
 
+/* No codec chip: I2S still paces the streams, the levels act on nothing. */
+static const avb_codec_clock_plan_s s_none_clock_plan[] = {
+    {48000, {12288000, 0}, {NULL, NULL}},
+    {96000, {24576000, 12288000}, {NULL, NULL}},
+    {192000, {24576000, 0}, {NULL, NULL}},
+};
+static const avb_codec_caps_s s_none_caps = {
+    .bit_rates = {.bit_rates = {24}, .num_rates = 1},
+    .max_input_channels = 2,
+    .max_output_channels = 2,
+    .control_ranges = {.vol_min_tenth_db = -955,
+                       .vol_max_tenth_db = 0,
+                       .vol_step_tenth_db = 5,
+                       .vol_default_tenth_db = -100,
+                       .gain_min_tenth_db = 0,
+                       .gain_max_tenth_db = 420,
+                       .gain_step_tenth_db = 60,
+                       .gain_default_tenth_db = 60},
+    .clock_plan = s_none_clock_plan,
+    .num_clock_plans = AVB_PLAN_ROWS(s_none_clock_plan),
+    .max_mclk_hz = 24576000,
+    .min_mclk_bclk_ratio = 2,
+    .apply_clock = NULL,
+};
+
 int16_t avb_codec_quantize_tenth_db(const codec_control_range_s *ranges,
                                      bool gain, int16_t value_tenth_db) {
   int16_t min = gain ? ranges->gain_min_tenth_db : ranges->vol_min_tenth_db;
@@ -229,6 +254,8 @@ const avb_codec_caps_s *avb_codec_get_caps(avb_codec_type_t codec_type) {
     return &s_es8388_caps;
   case avb_codec_type_es8389:
     return &s_es8389_caps;
+  case avb_codec_type_none:
+    return &s_none_caps;
   default:
     return NULL;
   }
@@ -590,6 +617,13 @@ esp_err_t avb_config_i2s(avb_state_s *state) {
                   },
           },
   };
+  if (state->config.codec_type == avb_codec_type_none) {
+    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.bclk = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.ws = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
+  }
   std_cfg.clk_cfg.mclk_multiple =
       state->codec_mclk_hz / state->config.default_sample_rate;
   /* Use APLL as the clock source so the Milan media-clock PLL
@@ -631,9 +665,8 @@ esp_err_t avb_config_i2s(avb_state_s *state) {
    * in the 2.4 GHz channel and held a station talker's uplink to about
    * 1900 of its 4000 frames/s. The weakest pad drive slows the edges
    * that carry those harmonics. */
-  const int i2s_output_pins[] = {
-      state->config.codec_pins.mclk, state->config.codec_pins.bclk,
-      state->config.codec_pins.ws, state->config.codec_pins.dout};
+  const int i2s_output_pins[] = {std_cfg.gpio_cfg.mclk, std_cfg.gpio_cfg.bclk,
+                                 std_cfg.gpio_cfg.ws, std_cfg.gpio_cfg.dout};
   for (size_t i = 0; i < sizeof(i2s_output_pins) / sizeof(i2s_output_pins[0]);
        i++) {
     if (i2s_output_pins[i] >= 0) {
@@ -705,7 +738,7 @@ static esp_err_t audio_hw_reclock(avb_state_s *state, uint32_t rate,
                                   const void *codec_clock_data, bool park) {
   const avb_codec_caps_s *caps = avb_codec_get_caps(state->config.codec_type);
   const audio_codec_if_t *cif = (const audio_codec_if_t *)state->codec_if;
-  if (cif->enable)
+  if (cif && cif->enable)
     cif->enable(cif, false);
   ESP_RETURN_ON_ERROR(audio_channel_disable(state->i2s_tx_handle), TAG,
                       "i2s tx disable");
@@ -755,7 +788,7 @@ static esp_err_t audio_hw_reclock(avb_state_s *state, uint32_t rate,
       .sample_rate = rate,
       .mclk_multiple = mclk_multiple,
   };
-  if (cif->set_fs && cif->set_fs(cif, &fs) != 0) {
+  if (cif && cif->set_fs && cif->set_fs(cif, &fs) != 0) {
     ESP_LOGE(TAG, "Rate change: codec set_fs failed");
     return ESP_FAIL;
   }
@@ -764,7 +797,7 @@ static esp_err_t audio_hw_reclock(avb_state_s *state, uint32_t rate,
     ESP_LOGE(TAG, "Rate change: codec clock programming failed");
     return ESP_FAIL;
   }
-  if (cif->enable && cif->enable(cif, true) != 0) {
+  if (cif && cif->enable && cif->enable(cif, true) != 0) {
     ESP_LOGE(TAG, "Rate change: codec re-enable failed");
     return ESP_FAIL;
   }
@@ -797,7 +830,9 @@ esp_err_t avb_audio_set_rate(avb_state_s *state, uint32_t rate) {
              (unsigned long)rate);
     return ESP_ERR_NOT_SUPPORTED;
   }
-  if (!state->codec_enabled || !state->codec_if || !state->i2s_tx_handle ||
+  bool codec_ready = state->codec_if ||
+                     state->config.codec_type == avb_codec_type_none;
+  if (!state->codec_enabled || !codec_ready || !state->i2s_tx_handle ||
       !state->i2s_rx_handle) {
     return ESP_ERR_INVALID_STATE;
   }
@@ -1029,6 +1064,17 @@ static esp_err_t codec_factory_es8389(avb_state_s *state,
   return ESP_OK;
 }
 
+static void codec_set_default_levels(avb_state_s *state,
+                                     const avb_codec_caps_s *caps) {
+  state->codec_ranges = caps->control_ranges;
+  state->codec_ranges.vol_default_tenth_db = avb_codec_quantize_tenth_db(
+      &state->codec_ranges, false, state->config.default_speaker_vol_tenth_db);
+  state->codec_ranges.gain_default_tenth_db = avb_codec_quantize_tenth_db(
+      &state->codec_ranges, true, state->config.default_mic_gain_tenth_db);
+  state->ctrl_speaker_vol = state->codec_ranges.vol_default_tenth_db / 10.0f;
+  state->ctrl_mic_gain = state->codec_ranges.gain_default_tenth_db / 10.0f;
+}
+
 /* Configure the codec selected by state->config.codec_type.
  *
  * Generic shell handles I2C bus + GPIO + sample-format/enable + AECP control
@@ -1058,6 +1104,13 @@ esp_err_t avb_config_codec(avb_state_s *state) {
   if (state->supported_bits_per_sample.num_rates == 0) {
     ESP_LOGE(TAG, "No effective codec bit-depth capability");
     return ESP_FAIL;
+  }
+
+  if (state->config.codec_type == avb_codec_type_none) {
+    state->codec_enabled = true;
+    codec_set_default_levels(state, caps);
+    ESP_LOGI(TAG, "No codec chip: I2S runs, levels are kept but unused");
+    return ESP_OK;
   }
 
   i2c_master_bus_handle_t bus;
@@ -1126,14 +1179,7 @@ esp_err_t avb_config_codec(avb_state_s *state) {
   }
   state->codec_enabled = true;
   state->codec_if = result.codec_if;
-
-  state->codec_ranges = caps->control_ranges;
-  state->codec_ranges.vol_default_tenth_db = avb_codec_quantize_tenth_db(
-      &state->codec_ranges, false, state->config.default_speaker_vol_tenth_db);
-  state->codec_ranges.gain_default_tenth_db = avb_codec_quantize_tenth_db(
-      &state->codec_ranges, true, state->config.default_mic_gain_tenth_db);
-  state->ctrl_speaker_vol = state->codec_ranges.vol_default_tenth_db / 10.0f;
-  state->ctrl_mic_gain = state->codec_ranges.gain_default_tenth_db / 10.0f;
+  codec_set_default_levels(state, caps);
 
   if (result.codec_if->set_vol) {
     result.codec_if->set_vol(result.codec_if, state->ctrl_speaker_vol);
