@@ -60,7 +60,7 @@ typedef struct i2s_channel_obj_t *i2s_chan_handle_t;
 #define VLAN 3
 
 /* Maximum number of endpoints to remember */
-#define AVB_MAX_NUM_TALKERS 10
+#define AVB_MAX_NUM_TALKERS 32
 #define AVB_MAX_NUM_LISTENERS 10
 #define AVB_MAX_NUM_CONTROLLERS 10
 

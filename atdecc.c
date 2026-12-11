@@ -1778,6 +1778,18 @@ int avb_send_aecp_rsp_read_descr_clock_domain(avb_state_s *state,
   return ret;
 }
 
+/* True when one of this entity's inputs is bound to the talker. */
+static bool avb_talker_bound(const avb_state_s *state,
+                             const unique_id_t *entity_id) {
+  for (size_t i = 0;
+       i < state->num_input_streams && i < AVB_MAX_NUM_INPUT_STREAMS; i++) {
+    if (memcmp(state->input_streams[i].talker_id, entity_id, UNIQUE_ID_LEN) ==
+        0)
+      return true;
+  }
+  return false;
+}
+
 int avb_process_adp(avb_state_s *state, adp_message_s *msg,
                     eth_addr_t *src_addr) {
 
@@ -1846,11 +1858,17 @@ int avb_process_adp(avb_state_s *state, adp_message_s *msg,
           state->talkers[state->num_talkers] = talker;
           state->num_talkers++;
         }
-        // if talker list is full, then replace the oldest talker
+        // if talker list is full, replace the oldest talker no input uses
         else {
-          memmove(&state->talkers[0], &state->talkers[1],
-                  (state->num_talkers - 1) * sizeof(avb_talker_s));
-          state->talkers[state->num_talkers - 1] = talker;
+          size_t victim = 0;
+          while (victim < state->num_talkers &&
+                 avb_talker_bound(state, &state->talkers[victim].entity_id))
+            victim++;
+          if (victim < state->num_talkers) {
+            memmove(&state->talkers[victim], &state->talkers[victim + 1],
+                    (state->num_talkers - 1 - victim) * sizeof(avb_talker_s));
+            state->talkers[state->num_talkers - 1] = talker;
+          }
         }
 #ifndef CONFIG_ESP_AVB_DISABLE_FAST_CONNECT
         /* Milan v1.3 §5.5.3.6.9: a listener whose bound talker has just
