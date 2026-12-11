@@ -927,7 +927,7 @@ void avb_lite_update_stream_tx_addrs(avb_state_s *state) {
          * driver's group-frame throttle keys on the MSDU DA), but a
          * frame whose MSDU DA equals the AP's own MAC is consumed
          * inside the esp_hosted radio processor and never crosses to
-         * the bridge host. Flipping the U/L bit yields a deterministic
+         * the bridge host. Setting the U/L bit yields a deterministic
          * locally administered unicast address the radio forwards as
          * unknown DA, the bridge restores the advertised destination
          * by stream_id regardless of the carrier value. */
