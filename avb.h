@@ -214,6 +214,9 @@ static inline void avb_crf_format_for_rate(uint32_t rate, uint8_t out[8]) {
 /* Maximum message length */
 #define AVB_MAX_MSG_LEN 600
 
+/* MRPDUs can fill a whole Ethernet payload. */
+#define AVB_MAX_RX_MSG_LEN 1500
+
 /* Preamble before the control data */
 #define AVTP_CDL_PREAMBLE_LEN 12
 
@@ -542,7 +545,7 @@ typedef union {
   avtp_msgbuf_u avtp;
   msrp_msgbuf_s msrp;
   mvrp_vlan_id_message_s mvrp;
-  uint8_t raw[AVB_MAX_MSG_LEN];
+  uint8_t raw[AVB_MAX_RX_MSG_LEN];
 } avb_msgbuf_u;
 
 /* Talker */
@@ -767,7 +770,7 @@ typedef struct {
                                   // mode where NUM_PORTS = 1.
   uint8_t src_addr[ETH_ADDR_LEN]; // source MAC address
   uint16_t length;                // payload length (ETH header stripped)
-  uint8_t data[AVB_MAX_MSG_LEN];  // payload data
+  uint8_t data[AVB_MAX_RX_MSG_LEN]; // payload data
 } ctrl_rx_pkt_t;
 
 /* Stream RX handler callback — invoked inline from the EMAC RX task

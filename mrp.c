@@ -2595,14 +2595,14 @@ void mrp_rx_msrp(avb_state_s *state, int port, msrp_msgbuf_s *msg,
   if (port < 0 || port >= CONFIG_ESP_AVB_NUM_PORTS)
     return;
   /* Parse what was received. messages_raw[] only sizes the struct; the
-   * PDU sits in the AVB_MAX_MSG_LEN receive buffer. Bounded by the
+   * PDU sits in the AVB_MAX_RX_MSG_LEN receive buffer. Bounded by the
    * struct, every message longer than 200 bytes was dropped as
    * malformed: a switch's Talker Advertise list for 13 talkers (342
    * bytes) registered none of them, and listeners declared Asking
    * Failed for streams that were there. */
   size_t raw_len = length > 1 ? length - 1 : 0; /* after ProtocolVersion */
-  if (raw_len > AVB_MAX_MSG_LEN - 1)
-    raw_len = AVB_MAX_MSG_LEN - 1;
+  if (raw_len > AVB_MAX_RX_MSG_LEN - 1)
+    raw_len = AVB_MAX_RX_MSG_LEN - 1;
 
   /* An MRPDU carries a sequence of MESSAGES (attr_type + attr_len +
    * attr_list_len + AttributeList); each AttributeList carries one or

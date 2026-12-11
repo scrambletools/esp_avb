@@ -2413,8 +2413,12 @@ static esp_err_t avb_unified_rx_cb_inner(esp_eth_handle_t eth_handle,
       memcpy(pkt.src_addr, buf + ETH_ADDR_LEN, ETH_ADDR_LEN);
       /* Copy payload (strip ETH header) */
       uint32_t payload_len = len - ETH_HEADER_LEN;
-      if (payload_len > AVB_MAX_MSG_LEN)
-        payload_len = AVB_MAX_MSG_LEN;
+      uint32_t payload_cap =
+          (pkt.protocol_idx == MSRP || pkt.protocol_idx == MVRP)
+              ? AVB_MAX_RX_MSG_LEN
+              : AVB_MAX_MSG_LEN;
+      if (payload_len > payload_cap)
+        payload_len = payload_cap;
       pkt.length = payload_len;
       memcpy(pkt.data, buf + ETH_HEADER_LEN, payload_len);
       /* Non-blocking send — drop if queue full rather than stalling EMAC */

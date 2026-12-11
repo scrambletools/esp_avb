@@ -2265,8 +2265,8 @@ static void avb_task(void *task_param) {
     /* Use max(AVB_POLL_INTERVAL_MS, one tick) to guarantee yield.
      * With 100Hz ticks, pdMS_TO_TICKS(1) = 0 which busy-loops. */
     int ret = avb_net_recv_ctrl(state, &protocol_idx, &ingress_port,
-                                &state->rxbuf[0], AVB_MAX_MSG_LEN, &src_addr,
-                                portTICK_PERIOD_MS);
+                                &state->rxbuf[0], AVB_MAX_RX_MSG_LEN,
+                                &src_addr, portTICK_PERIOD_MS);
     if (ret > 0 && protocol_idx >= 0 && protocol_idx < AVB_NUM_PROTOCOLS) {
       /* Copy payload and source addr into the protocol-indexed slot so
        * avb_process_rx_message can access them at state->rxbuf[idx] */
