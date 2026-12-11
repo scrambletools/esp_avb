@@ -9,3 +9,4 @@ dependencies:
 targets:
   - esp32p4
   - esp32c6
+  - esp32s3
